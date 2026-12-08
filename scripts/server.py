@@ -10,12 +10,13 @@ import glob, hashlib, io, json, mimetypes, os, random, re, shutil, subprocess, s
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(__file__))
-from common import CATEGORIES, DATA, IMG, JEV_OUT, LABELS, ROOT, VID, WORK, load, save
+from common import CATEGORIES, DATA, IMG, JEV_OUT, LABELS, ROOT, VID, WORK, clean_path, find_claude, load, save
 
 PORT = int(os.environ.get("PORT", 8765))
 DASH = os.path.join(ROOT, "dashboard")
 PEEK = os.path.join(DASH, "peek")
 OVERRIDES = os.path.join(WORK, "overrides.json")
+PEOPLE = os.path.join(DATA, "people.json")
 SCRIPTS = os.path.join(ROOT, "scripts")
 PY = sys.executable
 job = {"step": None, "running": False, "log": [], "code": None, "phase": None, "phases": [], "done": 0, "total": 0,
@@ -43,9 +44,11 @@ def state():
             "label": bool(claude_files) or os.path.exists(JEV_OUT),
             "jev_labels": os.path.exists(JEV_OUT),
             "apply": bool(src.get("sorted")) and os.path.exists(os.path.join(DATA, "labels.json")),
+            "faces": os.path.exists(PEOPLE),
         },
         "jev_key": has_jev_key(),
-        "claude_cli": bool(shutil.which("claude")),
+        "claude_cli": bool(find_claude()),
+        "people": people_summary(),
         "overrides": len(load(OVERRIDES, {})),
         "job": {k: job[k] for k in ("step", "running", "code", "phase", "phases", "done", "total", "started", "phase_started", "timings")}
                | {"log": job["log"][-40:], "now": time.time()},
@@ -64,13 +67,73 @@ def live_labels():
     return out
 
 
+_copies = {"key": None, "map": {}}
+
+
+def sorted_copy(original):
+    """Where the sorted copy of an original is, for when the original was deleted (read from sorted.csv)."""
+    dest = load(os.path.join(DATA, "source.json"), {}).get("sorted")
+    listing = dest and os.path.join(dest, "sorted.csv")
+    if not listing or not os.path.exists(listing):
+        return None
+    key = (listing, os.path.getmtime(listing))
+    if _copies["key"] != key:
+        import csv
+        with open(listing, encoding="utf-8-sig") as f:
+            rows = list(csv.reader(f))[1:]
+        _copies.update(key=key, map={r[2]: os.path.join(dest, r[0]) for r in rows
+                                     if not r[1].replace("\\", "/").startswith("People")})
+    p = _copies["map"].get(original)
+    return p if p and os.path.exists(p) else None
+
+
+def people_summary():
+    ppl = load(PEOPLE, {}).get("people", [])
+    return {"groups": len([p for p in ppl if not p.get("hidden")]),
+            "named": len([p for p in ppl if p.get("name") and not p.get("hidden")])}
+
+
+def edit_people(body):
+    """Name a person, hide a group ("not someone I know"), or merge two groups that are the same person."""
+    data = load(PEOPLE)
+    if not data:
+        raise ValueError("Find faces first.")
+    by = {p["key"]: p for p in data["people"]}
+    if body.get("merge"):
+        into, other = (by.get(k) for k in body["merge"])
+        if not into or not other or into is other:
+            raise ValueError("Pick two different people to merge.")
+        import numpy as np
+        a, b = np.array(into["center"]) * len(into["faces"]), np.array(other["center"]) * len(other["faces"])
+        c = (a + b) / (np.linalg.norm(a + b) or 1)
+        into.update(faces=into["faces"] + other["faces"], files=sorted(set(into["files"]) | set(other["files"])),
+                    center=[round(float(x), 4) for x in c], name=into.get("name") or other.get("name", ""))
+        data["people"].remove(other)
+        data["people"].sort(key=lambda p: -len(p["files"]))
+    else:
+        p = by.get(body.get("key"))
+        if not p:
+            raise ValueError("That person is gone. Reload the page.")
+        if "name" in body:
+            name = str(body["name"]).strip()[:60]
+            if any(ch in name for ch in r'/\:*?"<>|'):
+                raise ValueError(r'A name cannot contain / \ : * ? " < > |')
+            p["name"] = name
+        if "hidden" in body:
+            p["hidden"] = bool(body["hidden"])
+    save(PEOPLE, data)
+    return data
+
+
 def clear_library():
     """A new folder (or sample size) means the old labels no longer match."""
     for f in (os.path.join(DATA, "labels.json"), os.path.join(DATA, "dupes.json"), JEV_OUT, OVERRIDES):
         if os.path.exists(f):
             os.remove(f)
-    for d in (LABELS, os.path.join(WORK, "sheets")):
+    for d in (LABELS, os.path.join(WORK, "sheets"), os.path.join(WORK, "faces"), os.path.join(DATA, "faces")):
         shutil.rmtree(d, ignore_errors=True)
+    if os.path.exists(PEOPLE):
+        os.remove(PEOPLE)
 
 
 def categories_fingerprint():
@@ -79,7 +142,9 @@ def categories_fingerprint():
 
 def stream(cmd):
     """Run one script, keep its output for the log, and read PROGRESS lines."""
-    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, cwd=ROOT)
+    env = dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8")  # file names with any letters, on Windows too
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+                         errors="replace", cwd=ROOT, env=env)
     for line in p.stdout:
         line = line.rstrip()
         m = re.match(r"PROGRESS (\d+) (\d+)", line)
@@ -107,20 +172,21 @@ def run_phase(name, cmd):
 
 
 def sort_all(args):
-    source = (args.get("source") or "").strip().rstrip("/")
+    source = clean_path(args.get("source"))
     dest = (args.get("dest") or "").strip()
     limit = int(args.get("limit") or 0)
     labeler = args.get("labeler") or "claude"
     if not source or not os.path.isdir(os.path.expanduser(source)):
         raise ValueError("Choose the folder with your photos first.")
-    if labeler == "claude" and not shutil.which("claude"):
+    if labeler == "claude" and not find_claude():
         raise ValueError("Claude Code is not installed, so it can't label the photos. Install it, or use Jev under Advanced.")
     if labeler == "jev" and not has_jev_key():
         raise ValueError("Add JEV_KEY=your-key to a .env file in this folder to use Jev.")
     src = load(os.path.join(DATA, "source.json"), {})
     have = os.path.exists(os.path.join(DATA, "inventory.json"))
     need_scan = not have or src.get("source") != os.path.expanduser(source) or int(src.get("limit") or 0) != limit
-    phases = (["scan"] if need_scan else []) + ["dupes", "label", "apply"]
+    faces = bool(args.get("faces"))
+    phases = (["scan"] if need_scan else []) + ["dupes", "label", "apply"] + (["faces"] if faces else [])
 
     def body():
         def fail(code):
@@ -146,6 +212,8 @@ def sort_all(args):
             job["log"].append(f"A few files could not be labelled; they go to the catch-all folders.")
         if run_phase("apply", [os.path.join(SCRIPTS, "apply.py"), dest]):
             return fail(1)
+        if faces and run_phase("faces", [os.path.join(SCRIPTS, "faces.py")]):
+            return fail(1)
         job.update(running=False, code=0, phase="done")
     start_job("sort", phases, body)
 
@@ -155,6 +223,7 @@ def run_single(step, args):
         "scan": ["scan.py", args.get("source", "")] + (["--limit", str(args["limit"])] if args.get("limit") else []),
         "dupes": ["dupes.py"], "estimate": ["label_jev.py", "--estimate"], "jev": ["label_jev.py"],
         "claude": ["label_claude.py"], "apply": ["apply.py", args.get("dest", "")],
+        "faces": ["faces.py"], "regroup": ["faces.py", "--regroup"], "people": ["apply.py", args.get("dest", ""), "--people-only"],
     }
     if step not in cmds:
         raise ValueError("unknown step")
@@ -169,7 +238,7 @@ def run_single(step, args):
 
 def peek(source):
     """Count what is in a folder and make a few tiny previews, right after it is picked."""
-    source = os.path.expanduser(source.strip().rstrip("/"))
+    source = os.path.expanduser(clean_path(source))
     if not os.path.isdir(source):
         raise ValueError("That folder does not exist.")
     photos, videos, size, pics = 0, 0, 0, []
@@ -219,13 +288,16 @@ def open_path(path, reveal=False):
     if sys.platform == "darwin":
         subprocess.run(["open", "-R", path] if reveal else ["open", path])
     elif sys.platform.startswith("win"):
+        path = os.path.normpath(path)  # Explorer does not understand forward slashes
         subprocess.run(["explorer", "/select," + path] if reveal else ["explorer", path])
     else:
         subprocess.run(["xdg-open", os.path.dirname(path) if reveal else path])
 
 
 def pick_folder(prompt):
-    """Native macOS folder picker, shown in front of the browser."""
+    """Native folder picker (macOS or Windows), shown in front of the browser."""
+    if sys.platform.startswith("win"):
+        return pick_folder_windows(prompt)
     if sys.platform != "darwin":
         return None
     prompt = prompt.replace('"', "'")[:120]
@@ -234,6 +306,21 @@ def pick_folder(prompt):
               'end tell')
     r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True)
     return r.stdout.strip().rstrip("/") or None
+
+
+def pick_folder_windows(prompt):
+    """The Windows folder picker, through PowerShell, kept on top of the browser."""
+    script = (
+        "Add-Type -AssemblyName System.Windows.Forms;"
+        "$owner = New-Object System.Windows.Forms.Form -Property @{TopMost=$true; ShowInTaskbar=$false};"
+        "$d = New-Object System.Windows.Forms.FolderBrowserDialog;"
+        "$d.Description = $env:PICK_PROMPT; $d.ShowNewFolderButton = $true;"
+        "if ($d.ShowDialog($owner) -eq 'OK') { [Console]::OutputEncoding = [Text.Encoding]::UTF8; $d.SelectedPath }")
+    env = dict(os.environ, PICK_PROMPT=prompt[:120])  # passed as data, never pasted into the script
+    r = subprocess.run(["powershell", "-NoProfile", "-STA", "-NonInteractive", "-Command", script],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace", env=env,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    return clean_path(r.stdout.strip()) or None
 
 
 class H(SimpleHTTPRequestHandler):
@@ -271,9 +358,9 @@ class H(SimpleHTTPRequestHandler):
     def send_original(self, i):
         inv = load(os.path.join(DATA, "inventory.json"), [])
         rec = next((r for r in inv if r["id"] == i), None)
-        if not rec or not os.path.exists(rec["path"]):
+        path = rec and (rec["path"] if os.path.exists(rec["path"]) else sorted_copy(rec["path"]))
+        if not path:
             return self.send_error(404)
-        path = rec["path"]
         if rec["ext"] in (".heic", ".heif", ".tif", ".tiff", ".bmp"):  # browsers can't show these: convert
             from PIL import Image, ImageOps
             try:
@@ -344,6 +431,8 @@ class H(SimpleHTTPRequestHandler):
                     raise ValueError("Keep at least one photo folder and one video folder.")
                 save(CATEGORIES, cats)
                 save(os.path.join(DATA, "categories.json"), cats)
+            elif p == "/api/people":
+                edit_people(body)
             elif p == "/api/move":
                 ov = load(OVERRIDES, {})
                 ov[str(body["id"])] = body["key"]
@@ -355,7 +444,10 @@ class H(SimpleHTTPRequestHandler):
                 src = load(os.path.join(DATA, "source.json"), {})
                 if body.get("id") is not None:
                     rec = next(r for r in load(os.path.join(DATA, "inventory.json")) if r["id"] == int(body["id"]))
-                    open_path(rec["path"], reveal=True)
+                    where = rec["path"] if os.path.exists(rec["path"]) else sorted_copy(rec["path"])
+                    if not where:
+                        raise ValueError("The original of this photo is gone, and no sorted copy was found.")
+                    open_path(where, reveal=True)
                 elif src.get("sorted"):
                     folder = body.get("folder")
                     path = os.path.join(src["sorted"], folder) if folder else src["sorted"]

@@ -13,9 +13,9 @@ Point Claude at your camera roll. It looks at every photo and video, sorts them 
 
 ## Start here (no coding needed)
 
-You need a Mac and a Claude plan. Windows and Linux work too, with a few less conveniences.
+You need a Mac or a Windows PC, and a Claude plan. Linux works too, with a few less conveniences.
 
-**1. Install Claude Code** from [claude.com/claude-code](https://claude.com/claude-code). Then open the **Terminal** app (press `⌘ Space`, type *Terminal*, press Enter), type `claude` and press Enter.
+**1. Install Claude Code** from [claude.com/claude-code](https://claude.com/claude-code). Then open a terminal (Mac: press `⌘ Space`, type *Terminal*, press Enter. Windows: press the Windows key, type *PowerShell*, press Enter), type `claude` and press Enter.
 
 **2. Paste this to Claude:**
 
@@ -44,7 +44,7 @@ It shows how long it usually takes, then sorts on its own while you watch every 
 
 The dashboard lives at **http://127.0.0.1:8765** while it's running. To open it again later, either:
 
-- double-click **Open Photo Sorter.command** in the `claude-photo-sorter` folder (it's in your home folder), or
+- double-click **Open Photo Sorter.command** (Mac) or **Open Photo Sorter.cmd** (Windows) in the `claude-photo-sorter` folder (it's in your home folder), or
 - tell Claude "open my photo sorter".
 
 Press **New sort** to sort a different folder, or send the copies somewhere else.
@@ -58,7 +58,8 @@ Press **New sort** to sort a different folder, or send the copies somewhere else
 | **Advanced** (in the setup card) | See the folders that will be made, remove any, or press **+** to add your own. Choose Claude or Jev. Try 200 photos first. |
 | **Click a folder** | Browse everything in it. Click a photo to see it full size, flip with the arrow keys, and **Move to** another folder if it's wrong. |
 | **Edit folders** | Rename folders and describe what goes in each. |
-| **Open sorted folder** | Opens the result in Finder. |
+| **People** | Optional. Finds faces and groups each person's photos (see below). Name them, then **Make People folders**. |
+| **Open sorted folder** | Opens the result in Finder (or File Explorer on Windows). |
 | ☀ / ☾ | Light or dark. |
 
 Want a look without your own photos? Run `./start.sh --demo`.
@@ -79,10 +80,20 @@ Want a look without your own photos? Run `./start.sh --demo`.
 | Speed | About a minute per 1,000 files | About 75 seconds per 1,000 files |
 | Setup | Nothing | Put `JEV_KEY=your-key` in a `.env` file in this folder |
 
+### Group by people (optional)
+
+Tick **Also group photos by people** under **Advanced**, or press **People** after sorting. It finds the faces in your photos and puts each person's photos together. You type a name for each person (or mark them "Not someone I know"), merge any person who was split in two, and press **Make People folders** to get `People/<name>` folders next to the others. A photo with three named people is copied into all three.
+
+- It runs only on your computer, with OpenCV's [YuNet](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet) (MIT) and [SFace](https://github.com/opencv/opencv_zoo/tree/main/models/face_recognition_sface) (Apache 2.0) models, about 40 MB, downloaded once into `models/` and checked against a fixed checksum. Claude never sees the faces.
+- Grouping errs on the strict side: on the public LFW face set it put no wrong person and no stranger into a group, and kept 98% of each person's photos together. Real camera rolls are harder (babies growing up, side views, sunglasses), so expect to merge a few groups by hand.
+- Only people in 3 or more photos are shown. Videos and duplicates are skipped.
+- On its own: `.venv/bin/python scripts/faces.py` (`--regroup` groups again without looking at the photos again).
+
 ## Privacy
 
 - The dashboard only listens on `127.0.0.1`, so nothing else on your network can reach it.
 - Previews, labels and the file list stay in `dashboard/data/` and `work/`, which are never committed.
+- Face grouping is off unless you turn it on. Face fingerprints are biometric data: they stay in `work/faces/` and `dashboard/data/` on your computer and are deleted when you sort a different folder.
 - With Claude, the small previews are read by Claude Code the same way as anything else you share with it. With Jev, a 280px preview of each file goes to TypeSafe's API. Originals never leave your computer.
 
 ## Running it by hand
@@ -92,7 +103,14 @@ Want a look without your own photos? Run `./start.sh --demo`.
 ./start.sh          # opens http://127.0.0.1:8765
 ```
 
-Every step is also a script in `scripts/` (`scan.py`, `dupes.py`, `label_claude.py`, `label_jev.py`, `apply.py`). Agents read `CLAUDE.md` (or `AGENTS.md`) for the full playbook. Needs Python 3.9+, and ffmpeg for video previews (`brew install ffmpeg`).
+On Windows, in PowerShell (or just double-click **Open Photo Sorter.cmd**, which sets up on first run):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\setup.ps1     # once
+powershell -ExecutionPolicy Bypass -File .\start.ps1     # opens http://127.0.0.1:8765  (add -Demo for the demo)
+```
+
+Every step is also a script in `scripts/` (`scan.py`, `dupes.py`, `label_claude.py`, `label_jev.py`, `apply.py`). Agents read `CLAUDE.md` (or `AGENTS.md`) for the full playbook. Needs Python 3.9+, and ffmpeg for video previews (`brew install ffmpeg` on a Mac, `winget install Gyan.FFmpeg` on Windows).
 
 ## License
 
