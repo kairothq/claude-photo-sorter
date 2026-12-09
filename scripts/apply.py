@@ -9,17 +9,23 @@ Originals are never moved, renamed or deleted. Also writes sorted.csv and duplic
 import csv, glob, os, shutil, subprocess, sys
 
 sys.path.insert(0, os.path.dirname(__file__))
-from common import CATEGORIES, DATA, JEV_OUT, LABELS, WORK, categories, load, save
+from common import CATEGORIES, DATA, JEV_OUT, LABELS, WORK, categories, clean_path, folder_name, load, save
 
 OVERRIDES = os.path.join(WORK, "overrides.json")
-src_dir = load(os.path.join(DATA, "source.json"), {}).get("source", "")
-default = os.path.join(os.path.dirname(src_dir.rstrip("/")), os.path.basename(src_dir.rstrip("/")) + " (sorted)") if src_dir else ""
+src_dir = clean_path(load(os.path.join(DATA, "source.json"), {}).get("source", ""))
+default = os.path.join(os.path.dirname(src_dir), os.path.basename(src_dir) + " (sorted)") if src_dir else ""
 dest = os.path.expanduser(sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] else default)
 if not dest:
     sys.exit('Usage: python scripts/apply.py "/where/to/put/Sorted"')
 if src_dir and os.path.abspath(dest).startswith(os.path.abspath(src_dir) + os.sep):
     sys.exit("Put the sorted folders outside the photos folder, or the next scan would count them twice.")
 recs = load(os.path.join(DATA, "inventory.json"))
+gone = [r for r in recs if not os.path.exists(r["path"])]
+if gone and "--people-only" not in sys.argv and os.path.exists(os.path.join(dest, "sorted.csv")):
+    # a rebuild removes the old copies first: never do that when they may be the only ones left
+    sys.exit(f"{len(gone)} of the original photos are no longer where they were scanned (for example {gone[0]['path']}). "
+             "Your sorted folders may be the only copy now, so they were left exactly as they are. "
+             "To sort again, scan the folder the photos are in now (New sort). People folders still work.")
 cats = {c["key"]: c for c in categories()}
 dupes = load(os.path.join(DATA, "dupes.json"), [])
 
@@ -64,50 +70,137 @@ def copy(src, dst):
     shutil.copy2(src, dst)
 
 
+keep = {}  # (original, folder) -> its copy from last time: a file already in the right folder is left alone
+written, copied = set(), [0]
+
+
+def place(r, folder, wc, src=None):
+    """Copy one file (from src, else its original) into dest/folder (a new name if one is taken) and list it in sorted.csv."""
+    was = keep.pop((r["path"], folder), None)
+    if was and os.path.isfile(os.path.join(dest, was)):
+        written.add(was)
+        wc.writerow([was, folder, r["path"]])
+        return
+    out_dir = os.path.join(dest, folder)
+    os.makedirs(out_dir, exist_ok=True)
+    target = os.path.join(out_dir, r["name"])
+    if os.path.exists(target):  # same name from another folder/year
+        b, e = os.path.splitext(r["name"])
+        target = os.path.join(out_dir, f"{b}__{r['id']}{e}")
+    if not os.path.exists(target):
+        copy(src or r["path"], target)
+        copied[0] += 1
+    written.add(os.path.relpath(target, dest))
+    wc.writerow([os.path.relpath(target, dest), folder, r["path"]])
+
+
+# named people only: unnamed groups and "not someone I know" get no folder
+people = [p for p in load(os.path.join(DATA, "people.json"), {}).get("people", []) if p.get("name", "").strip() and not p.get("hidden")]
+merged = {}
+for p in people:  # two groups given the same name are one person
+    key = folder_name(p["name"].strip()).lower()
+    if key in merged:
+        merged[key]["files"] = sorted(set(merged[key]["files"]) | set(p["files"]))
+    else:
+        merged[key] = {"name": p["name"].strip(), "files": list(p["files"])}
+people = list(merged.values())
+
+
+def is_people(folder):
+    return folder.replace("\\", "/").split("/")[0] == "People"
+
+
+if "--people-only" in sys.argv:  # rebuild just People/<name>; every other folder stays as it is
+    listing = os.path.join(dest, "sorted.csv")
+    if not os.path.exists(listing):
+        sys.exit("Build the folders first, then the People folders.")
+    with open(listing, encoding="utf-8-sig") as f:
+        head, *rows = list(csv.reader(f))
+    for row in rows:
+        if is_people(row[1]) and os.path.isfile(os.path.join(dest, row[0])):
+            os.remove(os.path.join(dest, row[0]))
+    for d, subdirs, files in os.walk(os.path.join(dest, "People"), topdown=False):
+        if not os.listdir(d):
+            os.rmdir(d)
+    with open(listing, "w", newline="", encoding="utf-8") as fc:
+        wc = csv.writer(fc)
+        wc.writerow(head)
+        wc.writerows(r for r in rows if not is_people(r[1]))
+        # originals deleted to save space? the sorted copy of the same photo works just as well
+        sorted_copy = {r[2]: os.path.join(dest, r[0]) for r in rows if not is_people(r[1])}
+        todo = [(p, byid[i]) for p in people for i in p["files"] if i in byid and i not in dupe_of]
+        lost, from_copies = 0, 0
+        for n, (p, r) in enumerate(todo, 1):
+            src = r["path"] if os.path.exists(r["path"]) else sorted_copy.get(r["path"])
+            if src and os.path.exists(src):
+                from_copies += src != r["path"]
+                place(r, os.path.join("People", folder_name(p["name"])), wc, src)
+            else:
+                lost += 1
+            if n % 10 == 0 or n == len(todo):
+                print(f"PROGRESS {n} {len(todo)}", flush=True)
+    print(f"People folders in {os.path.join(dest, 'People')}")
+    if from_copies:
+        print(f"  ({from_copies} photos were copied from the sorted folders because their originals are gone)")
+    if lost:
+        print(f"  ({lost} photos were skipped: neither the original nor a sorted copy was found)")
+    for p in people:
+        print(f"  {folder_name(p['name']):24} {sum(1 for i in p['files'] if i in byid and i not in dupe_of)}")
+    sys.exit()
+
 os.makedirs(dest, exist_ok=True)
 old = os.path.join(dest, "sorted.csv")
-if os.path.exists(old):  # rebuilding: remove only the copies this tool made last time
-    with open(old) as f:
+old_files = []
+if os.path.exists(old):  # sorting again: what is already in the right folder stays, only changes are copied
+    with open(old, encoding="utf-8-sig") as f:
         for row in csv.DictReader(f):
-            p = os.path.join(dest, row["file"])
-            if os.path.isfile(p):
-                os.remove(p)
-    for d, subdirs, files in os.walk(dest, topdown=False):
-        if d != dest and not os.listdir(d):
-            os.rmdir(d)
-with open(os.path.join(dest, "sorted.csv"), "w", newline="") as fc, \
-     open(os.path.join(dest, "duplicates.csv"), "w", newline="") as fd:
+            keep[(row["original_path"], row["folder"])] = row["file"]
+            old_files.append(row["file"])
+with open(os.path.join(dest, "sorted.csv"), "w", newline="", encoding="utf-8") as fc, \
+     open(os.path.join(dest, "duplicates.csv"), "w", newline="", encoding="utf-8") as fd:
     wc, wd = csv.writer(fc), csv.writer(fd)
     wc.writerow(["file", "folder", "original_path"])
     wd.writerow(["duplicate", "kept_copy", "type", "duplicate_path", "kept_path"])
     for n, r in enumerate(recs, 1):
-        folder = cats[labels[str(r["id"])]]["label"].replace("&", "and").replace("/", "-")
+        folder = folder_name(cats[labels[str(r["id"])]]["label"])
         if r["id"] in dupe_of:
             g = dupe_of[r["id"]]
             k = byid[g["keep"]]
             wd.writerow([r["name"], k["name"], g["type"], r["path"], k["path"]])
             folder = os.path.join("_Review", "duplicates")
-        out_dir = os.path.join(dest, folder)
-        os.makedirs(out_dir, exist_ok=True)
-        target = os.path.join(out_dir, r["name"])
-        if os.path.exists(target):  # same name from another folder/year
-            b, e = os.path.splitext(r["name"])
-            target = os.path.join(out_dir, f"{b}__{r['id']}{e}")
-        if not os.path.exists(target):
-            copy(r["path"], target)
-        wc.writerow([os.path.relpath(target, dest), folder, r["path"]])
+        place(r, folder, wc)
         if n % 25 == 0 or n == len(recs):
             print(f"PROGRESS {n} {len(recs)}", flush=True)
         if n % 500 == 0:
             print(f"  copied {n}/{len(recs)}", flush=True)
+    # People/<name>: one more copy of each photo for every named person in it (scripts/faces.py)
+    for p in people:
+        for i in p["files"]:
+            if i in byid and i not in dupe_of:
+                place(byid[i], os.path.join("People", folder_name(p["name"])), wc)
+
+removed = 0
+for f in set(old_files) - written:  # copies this tool made last time that now belong in another folder
+    if os.path.isfile(os.path.join(dest, f)):
+        os.remove(os.path.join(dest, f))
+        removed += 1
+for d, subdirs, files in os.walk(dest, topdown=False):
+    if d != dest and not os.listdir(d):
+        os.rmdir(d)
+if old_files:
+    print(f"Already sorted files stayed where they were: {len(written) - copied[0]} kept, {copied[0]} copied, {removed} moved out", flush=True)
 
 counts = {}
 for r in recs:
     if r["id"] not in dupe_of:
         counts[labels[str(r["id"])]] = counts.get(labels[str(r["id"])], 0) + 1
 print(f"Sorted into {dest}")
-for k, c in cats.items():
-    print(f"  {c['label']:24} {counts.get(k, 0)}")
-print(f"  {'_Review/duplicates':24} {len(dupe_of)}")
+for k, c in cats.items():  # folders nothing went into are not made, so not listed either
+    if counts.get(k):
+        print(f"  {c['label']:24} {counts[k]}")
+if dupe_of:
+    print(f"  {'_Review/duplicates':24} {len(dupe_of)}")
+for p in people:
+    print(f"  {'People/' + folder_name(p['name']):24} {sum(1 for i in p['files'] if i in byid and i not in dupe_of)}")
 if missing or fixed:
     print(f"  ({missing} files had no label and {fixed} had a wrong-type label; they went to the last folder of their kind)")

@@ -11,7 +11,11 @@ const fmt = n => Math.round(n).toLocaleString("en-US");
 const size = b => b >= 1e9 ? (b / 1e9).toFixed(1) + " GB" : Math.round(b / 1e6) + " MB";
 const mmss = s => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
 const roughly = s => s < 50 ? "under a minute" : s < 90 ? "about a minute" : `about ${Math.round(s / 60)} min`;
-const tilde = p => (p || "").replace(/^\/Users\/[^/]+/, "~");
+const tilde = p => (p || "").replace(/^\/Users\/[^/]+/, "~").replace(/^[A-Za-z]:\\Users\\[^\\]+/, "~");
+const isWin = () => S.platform === "win32";
+const canPick = () => S.platform === "darwin" || isWin();  // native folder picker available
+const fileApp = () => isWin() ? "Explorer" : "Finder";
+const folderName = label => label.replace(/&/g, "and").replace(/[\/\\:*?"<>|]/g, "-").replace(/^[ .]+|[ .]+$/g, "") || "Folder";  // same rule as scripts/common.py
 const el = (tag, attrs = {}, ...kids) => {
   const e = document.createElement(tag);
   for (const [k, v] of Object.entries(attrs)) {
@@ -40,6 +44,8 @@ const ICONS = {
   moon: '<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>',
   clock: '<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>',
   arrow: '<path d="M5 12h14"/><path d="m12 5 7 7-7 7"/>',
+  film: '<rect x="2" y="2" width="20" height="20" rx="2.5"/><path d="M7 2v20M17 2v20M2 12h20M2 7h5M2 17h5M17 17h5M17 7h5"/>',
+  users: '<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>',
 };
 const svg = n => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${ICONS[n]}</svg>`;
 const icon = n => { const s = el("span", { "data-icon": n }); s.innerHTML = svg(n); return s; };
@@ -62,7 +68,7 @@ $("theme").onclick = () => setTheme(document.documentElement.dataset.theme === "
 let S = {};                                 // server state
 let mode = "loading";                       // setup | running | done
 let cats = [], catBy = {}, items = [], byId = {}, dupeIds = new Set(), labels = {};
-const pick = { source: null, dest: null, peek: null, advanced: false, labeler: "claude", sample: false, typing: null };
+const pick = { source: null, dest: null, peek: null, advanced: false, labeler: "claude", sample: false, faces: false, typing: null };
 let tiles = [], run = "idle", order = [], released = 0, landed = 0, t0 = 0;
 const queue = [], flown = new Set();
 const stats = { photos: 0, videos: 0, dupes: 0, saved: 0 };
@@ -109,6 +115,8 @@ function setHeader() {
   $("total").textContent = fmt(items.length);
   $("btnOpen").hidden = !(mode === "done" && S.sorted);
   $("btnNew").hidden = mode !== "done";
+  $("btnPeople").hidden = !(mode === "done" && !DEMO);
+  $("btnReels").hidden = !(mode === "done" && !DEMO);
   $("k-checked-s").textContent = items.length && mode !== "setup" ? size(items.reduce((s, r) => s + r.bytes, 0)) + " in total" : "photos & videos";
   document.body.dataset.mode = mode;
 }
@@ -116,7 +124,7 @@ function setHeader() {
 /* ---------- folder cards ---------- */
 function card(c) {
   const wide = c.key === "_dupes";
-  const e = el("button", { class: "card" + (wide ? " wide review" : ""), onclick: () => mode === "setup" ? null : openFolder(c) },
+  const e = el("button", { class: "card empty" + (wide ? " wide review" : ""), onclick: () => mode === "setup" ? null : openFolder(c) },
     el("div", { class: "ch" }, el("span", {}, c.emoji || "📁"), el("span", { class: "name" }, c.label), el("span", { class: "mx-count" }, "0")),
     el("div", { class: "grid" }, Array.from({ length: wide ? 24 : 12 }, () => el("div", { class: "slot" }))));
   Object.assign(c, { el: e, badge: e.querySelector(".mx-count"), slots: [...e.querySelectorAll(".slot")], queued: 0, landed: [] });
@@ -194,6 +202,7 @@ function release(it) {
 }
 function land(it, c, live) {
   c.landed.push(it);
+  c.el.classList.remove("empty");  // empty folders are hidden once sorting is done
   if (live) {
     const recent = c.landed.slice(-c.slots.length).reverse();
     c.slots.forEach((s, i) => { const w = recent[i]; if (w && s.dataset.id !== String(w.id)) { s.dataset.id = w.id; s.replaceChildren(miniImg(w)); } });
@@ -217,7 +226,7 @@ function fillStatic() {  // results without animation
 }
 function showDone(celebrateNow) {
   document.body.classList.add("is-done");
-  $("bigF").textContent = `${cats.length} folders`;
+  $("bigF").textContent = `${cats.filter(c => c.landed && c.landed.length).length} folders`;
   $("chipD").textContent = `🗂️ ${fmt(stats.dupes)} duplicates`;
   $("chipS").textContent = `💾 ${size(stats.saved)} freed`;
   if (celebrateNow) { countUp($("bigN"), items.length, 900); confetti(); } else $("bigN").textContent = fmt(items.length);
@@ -295,9 +304,10 @@ function phaseEstimates(files, bytes, scan = true) {
     dupes: 2 + Math.pow(files / 1000, 2) * 4,
     label: 12 + files * 0.012 + Math.ceil(batches / 4) * 14,
     apply: 2 + files * 0.018,
+    faces: 4 + files * 0.6,  // decoding full-size photos is the slow part (HEIC most of all)
   };
 }
-const NAMES = { scan: "Looking at every file", dupes: "Finding duplicates", label: "Claude is sorting your photos", apply: "Building your folders" };
+const NAMES = { scan: "Looking at every file", dupes: "Finding duplicates", label: "Claude is sorting your photos", apply: "Building your folders", faces: "Finding faces", reels: "Making reels" };
 function overallProgress() {
   const j = S.job || {}; if (!j.phases || !j.phases.length) return 0;
   const est = runEstimates(), total = j.phases.reduce((s, p) => s + est[p], 0) || 1;
@@ -335,7 +345,7 @@ function renderPanel() {
 
 function setupCard() {
   const box = el("div", { class: "setup mx-rise" });
-  const mac = S.platform === "darwin";
+  const mac = canPick();
   const pathBox = (key, placeholder) => {
     const input = el("input", { class: "field", placeholder, value: pick[key] || "" });
     const use = el("button", { class: "mx-btn small solid", onclick: () => choose(key, input.value.trim()) }, "Use");
@@ -352,7 +362,7 @@ function setupCard() {
       el("p", {}, "A Google Photos or Apple Photos export, or any folder with photos and videos. Nothing in it gets moved or deleted."))));
     if (mac && pick.typing !== "source") box.append(el("div", { class: "acts" },
       el("button", { class: "mx-btn solid big-btn", onclick: () => pickFolder("source") }, icon("folder"), "Choose folder"), typeLink("source")));
-    else box.append(pathBox("source", "/Users/you/Pictures/Camera roll"));
+    else box.append(pathBox("source", isWin() ? "C:\\Users\\you\\Pictures\\Camera roll" : "/Users/you/Pictures/Camera roll"));
     if (S.source && S.source !== pick.source) box.append(el("button", { class: "linkish recent", onclick: () => choose("source", S.source) }, `Last time: ${tilde(S.source)}`));
     return box;
   }
@@ -366,7 +376,7 @@ function setupCard() {
   if (!pick.dest) {
     box.append(el("div", { class: "q" }, el("span", { class: "n" }, "2"), el("div", {},
       el("h2", {}, "Where should the sorted copies go?"),
-      el("p", {}, "Your originals stay where they are. On a Mac the copies take no extra space."))));
+      el("p", {}, "Your originals stay where they are." + (S.platform === "darwin" ? " On a Mac the copies take no extra space." : "")))));
     const sug = (pk && pk.suggested_dest) || pick.source + " (sorted)";
     if (mac && pick.typing !== "dest") box.append(el("div", { class: "acts col" },
       el("button", { class: "mx-btn solid big-btn", onclick: () => choose("dest", sug) }, icon("check"), "Next to my photos"),
@@ -427,7 +437,9 @@ function advancedBox(files) {
     lab("claude", "Claude", "Uses your Claude plan. No key needed."),
     lab("jev", "Jev by TypeSafe ", S.jev_key ? `Fast image model, billed per file: about ${fmt(files * TOKENS_PER_FILE)} tokens.` : "Needs JEV_KEY=your-key in a .env file in this folder.",
       el("span", { class: "paid" }, "PAID")),
-    el("label", { class: "check-row" }, el("input", { type: "checkbox", checked: pick.sample, onchange: e => { pick.sample = e.target.checked; renderPanel(); } }), "Try 200 random files first"));
+    el("label", { class: "check-row" }, el("input", { type: "checkbox", checked: pick.sample, onchange: e => { pick.sample = e.target.checked; renderPanel(); } }), "Try 200 random files first"),
+    el("label", { class: "check-row" }, el("input", { type: "checkbox", checked: pick.faces, onchange: e => { pick.faces = e.target.checked; renderPanel(); } }),
+      "Also group photos by people (faces are found on this computer, never uploaded)"));
 }
 
 async function saveCats(next) {
@@ -468,8 +480,8 @@ function resetStageForSetup() {
 function sortWithClaude() {
   if (mode === "running") return;
   if (mode === "done") return replay();
-  if (!pick.source) return S.platform === "darwin" ? pickFolder("source") : (pick.typing = "source", renderPanel());
-  if (!pick.dest) return S.platform === "darwin" ? pickFolder("dest") : (pick.typing = "dest", renderPanel());
+  if (!pick.source) return canPick() ? pickFolder("source") : (pick.typing = "source", renderPanel());
+  if (!pick.dest) return canPick() ? pickFolder("dest") : (pick.typing = "dest", renderPanel());
   startSorting();
 }
 
@@ -482,7 +494,7 @@ async function startSorting() {
   }
   if (pick.labeler === "claude" && S.claude_cli === false) return toast("Claude Code isn't installed on this computer. Install it, or pick Jev under Advanced.");
   try {
-    S = await api("/api/sort", { source: pick.source, dest: pick.dest, labeler: pick.labeler, limit: pick.sample ? 200 : 0 });
+    S = await api("/api/sort", { source: pick.source, dest: pick.dest, labeler: pick.labeler, limit: pick.sample ? 200 : 0, faces: pick.faces });
   } catch (e) { return; }
   runInfo = { files: pick.sample ? Math.min(200, files) : files, bytes: pick.peek ? pick.peek.bytes * (pick.sample ? Math.min(1, 200 / Math.max(1, files)) : 1) : 0 };
   beginRunning();
@@ -545,7 +557,7 @@ function runCard() {
   const steps = (j.phases || []).map(p => {
     const idx = j.phases.indexOf(p), cur = j.phases.indexOf(j.phase);
     const state = j.phase === "done" || idx < cur ? "ok" : p === j.phase ? (failed ? "bad" : "now") : "";
-    return el("li", { class: state }, state === "ok" ? icon("check") : el("i", {}), { scan: "Scan", dupes: "Duplicates", label: "Label", apply: "Folders" }[p]);
+    return el("li", { class: state }, state === "ok" ? icon("check") : el("i", {}), { scan: "Scan", dupes: "Duplicates", label: "Label", apply: "Folders", faces: "Faces" }[p]);
   });
   const pct = j.total ? Math.round(j.done / j.total * 100) : 0;
   return el("div", { class: "run" },
@@ -643,9 +655,219 @@ function openFolder(c) {
     el("div", { class: "fb-dialog wide", role: "dialog", "aria-label": c.label },
       el("div", { class: "fb-head" }, el("h2", {}, c.emoji || "📁", ` ${c.label}`, el("span", { class: "mx-count" }, fmt(all.length))),
         el("div", { class: "acts" },
-          S.sorted && !DEMO ? el("button", { class: "mx-btn small", onclick: () => api("/api/open", { folder: c.key === "_dupes" ? "_Review/duplicates" : c.label.replace(/&/g, "and").replace(/\//g, "-") }) }, icon("folder"), "Open in Finder") : null,
+          S.sorted && !DEMO ? el("button", { class: "mx-btn small", onclick: () => api("/api/open", { folder: c.key === "_dupes" ? "_Review/duplicates" : folderName(c.label) }) }, icon("folder"), `Open in ${fileApp()}`) : null,
           el("button", { class: "mx-icon", onclick: closeAll, "aria-label": "Close" }, icon("x")))),
       all.length ? grid : el("p", { class: "mx-empty", style: "padding:22px" }, "Nothing in this folder yet."))));
+}
+
+/* ---------- people: faces found on this computer (scripts/faces.py), named here ---------- */
+function browseGrid(all) {
+  const grid = el("div", { class: "browse" });
+  let shown = 0;
+  const more = () => {
+    grid.querySelector(".more")?.remove();
+    const from = shown;
+    all.slice(from, from + 120).forEach((it, k) => grid.append(el("button", { onclick: () => lightbox(all, from + k), "aria-label": it.name },
+      el("img", { src: it.src, alt: "", loading: "lazy" }))));
+    shown += 120;
+    if (shown < all.length) grid.append(el("button", { class: "mx-btn more", onclick: more }, `Show ${fmt(Math.min(120, all.length - shown))} more`));
+  };
+  more();
+  return grid;
+}
+
+async function waitForJob(onTick) {  // runs a single step on the server and waits for it
+  for (;;) {
+    await new Promise(r => setTimeout(r, 900));
+    let s; try { s = await fetch("/api/state", { cache: "no-store" }).then(r => r.json()); } catch (e) { continue; }
+    S = s; onTick && onTick(S.job);
+    if (!S.job.running) return S.job.code === 0;
+  }
+}
+
+async function runStep(step, extra, label, body) {
+  try { await api("/api/run", { step, ...extra }); } catch (e) { return false; }
+  return watchJob(label, body);
+}
+
+async function watchJob(label, body) {  // a progress bar in the panel until the server's job ends
+  const bar = el("i", { style: "width:0%" }), text = el("span", {}, label);
+  body.replaceChildren(el("div", { class: "people-wait" }, el("b", {}, text), el("div", { class: "pbar" }, bar)));
+  const ok = await waitForJob(j => {
+    bar.style.width = (j.total ? Math.round(j.done / j.total * 100) : 3) + "%";
+    if (j.total) text.textContent = `${label} · ${fmt(j.done)} of ${fmt(j.total)}`;
+  });
+  if (!ok) body.replaceChildren(el("pre", { class: "log" }, (S.job.log || []).slice(-8).join("\n")));
+  return ok;
+}
+
+async function openPeople() {
+  const body = el("div", { class: "people-body" });
+  const foot = el("div", { class: "fb-foot" });
+  const close = el("button", { class: "mx-icon", onclick: closeAll, "aria-label": "Close" }, icon("x"));
+  overlay(el("div", { class: "fb-scrim", onclick: e => e.target === e.currentTarget && closeAll() },
+    el("div", { class: "fb-dialog wide", role: "dialog", "aria-label": "People" },
+      el("div", { class: "fb-head" }, el("h2", {}, "👥 People"), el("div", { class: "acts" }, close)), body, foot)));
+
+  if (!S.steps || !S.steps.faces) {
+    body.replaceChildren(el("div", { class: "people-intro" },
+      el("h3", {}, "Group your photos by who is in them"),
+      el("p", {}, "Finds the faces in your photos and puts the same person's photos together. You then type a name for each person, and the next build makes a People folder for each one."),
+      el("p", { class: "meta" }, "It runs only on this computer with OpenCV's face models (about 40 MB, downloaded once). Faces are never uploaded, and Claude doesn't see them. Videos and duplicates are skipped.")));
+    foot.replaceChildren(el("span", { class: "spacer" }),
+      el("button", { class: "mx-btn solid", onclick: async () => { foot.replaceChildren(); if (await runStep("faces", {}, "Finding faces", body)) openPeople(); } }, "Find faces"));
+    return;
+  }
+  const data = await getJSON("people.json") || { people: [] };
+  const people = data.people, label = p => p.name || `Person ${people.indexOf(p) + 1}`;
+  let pending = Promise.resolve();
+  const count = el("span", { class: "meta" });
+  const make = el("button", { class: "mx-btn solid", onclick: async () => {
+    await pending;  // a name that is still saving counts too
+    foot.replaceChildren();
+    if (await runStep("people", { dest: S.sorted }, "Making People folders", body)) {
+      toast("People folders are ready, inside the sorted folder under People.");
+      openPeople();
+    }
+  } }, icon("folder"), "Make People folders");
+  const save = async (p, change) => {
+    try { await api("/api/people", { key: p.key, ...change }); Object.assign(p, change); } catch (e) { return false; }
+    return true;
+  };
+  const showPhotos = p => {
+    const all = p.files.map(id => byId[id]).filter(Boolean);
+    body.replaceChildren(el("div", { class: "people-back" },
+      el("button", { class: "mx-btn small", onclick: openPeople }, icon("left"), "All people"),
+      el("b", {}, label(p)), el("span", { class: "mx-count" }, fmt(all.length))), browseGrid(all));
+    paintIcons(body);
+  };
+  const personCard = p => {
+    const name = el("input", { class: "field", value: p.name, placeholder: "Who is this?", "aria-label": `Name for ${label(p)}` });
+    const commit = async () => {
+      if (name.value.trim() === p.name || !await save(p, { name: name.value.trim() })) return;
+      body.querySelectorAll(`option[value="${p.key}"]`).forEach(o => o.textContent = label(p));  // other cards' "Same person as…" menus
+      const named = people.filter(o => o.name && !o.hidden).length;
+      count.textContent = named ? `${named} named` : "Name someone to get a folder for them";
+      make.disabled = !named || !S.sorted;
+      toast(p.name ? `Saved: ${p.name}` : "Name removed");
+    };
+    name.onkeydown = e => { if (e.key === "Enter") name.blur(); };
+    name.onblur = () => { pending = pending.then(commit); };
+    const others = people.filter(o => o !== p && !o.hidden);
+    const same = el("select", { class: "mx-select", "aria-label": `Merge ${label(p)} with`, onchange: async e => {
+      if (!e.target.value) return;
+      try { await api("/api/people", { merge: [e.target.value, p.key] }); } catch (err) { return; }
+      toast("Merged"); openPeople();
+    } }, el("option", { value: "" }, "Same person as…"), others.map(o => el("option", { value: o.key }, label(o))));
+    return el("div", { class: "person" + (p.hidden ? " hidden" : "") },
+      el("button", { class: "face", onclick: () => showPhotos(p), "aria-label": `See ${label(p)}'s photos` },
+        el("img", { src: `data/faces/${p.cover}.jpg`, alt: "" }), el("span", { class: "n" }, `${fmt(p.files.length)} photos`)),
+      p.hidden ? el("b", {}, label(p)) : name,
+      el("div", { class: "row" },
+        p.hidden ? null : same,
+        el("button", { class: "mx-btn small ghost", onclick: async () => { if (await save(p, { hidden: !p.hidden })) openPeople(); } }, p.hidden ? "Show again" : "Not someone I know")));
+  };
+  const shown = people.filter(p => !p.hidden), hidden = people.filter(p => p.hidden);
+  body.replaceChildren(
+    shown.length ? el("div", { class: "people-grid" }, shown.map(personCard))
+      : el("p", { class: "mx-empty", style: "padding:22px" }, "No one appears in 3 or more photos yet."),
+    el("p", { class: "note people-note" }, `${fmt(data.photos_with_faces || 0)} photos have faces. ${fmt(data.ungrouped_faces || 0)} faces seen in fewer than 3 photos are left out. Give two groups the same name, or use "Same person as…", when one person was split in two. Only named people get a folder: leave a name empty and no folder is made.`),
+    hidden.length ? el("details", { class: "people-hidden" }, el("summary", {}, `Not someone I know (${hidden.length})`), el("div", { class: "people-grid" }, hidden.map(personCard))) : null);
+  const named = shown.filter(p => p.name).length;
+  count.textContent = named ? `${named} named` : "Name someone to get a folder for them";
+  make.disabled = !named || !S.sorted;
+  foot.replaceChildren(
+    el("button", { class: "mx-btn", onclick: async () => { foot.replaceChildren(); if (await runStep("faces", {}, "Checking new photos for faces", body)) openPeople(); } }, "Look again"),
+    el("span", { class: "spacer" }), count, make);
+  paintIcons($("overlay"));
+}
+
+/* ---------- reels: short 9:16 videos made from the sorted library (scripts/reels.py) ---------- */
+async function openReels() {
+  const body = el("div", { class: "people-body" });
+  const foot = el("div", { class: "fb-foot reels-foot" });
+  overlay(el("div", { class: "fb-scrim", onclick: e => e.target === e.currentTarget && closeAll() },
+    el("div", { class: "fb-dialog wide", role: "dialog", "aria-label": "Reels" },
+      el("div", { class: "fb-head" }, el("h2", {}, "🎬 Reels"),
+        el("div", { class: "acts" }, el("button", { class: "mx-icon", onclick: closeAll, "aria-label": "Close" }, icon("x")))), body, foot)));
+  const still = () => $("overlay").contains(body);  // the panel was not closed meanwhile
+  if (S.job && S.job.running && S.job.step === "reels") {  // still making them: show how far it got
+    foot.replaceChildren();
+    if (await watchJob("Making reels", body) && still()) openReels();
+    return;
+  }
+  const reels = S.reels || [];
+  const choose = el("button", { class: "mx-btn solid", disabled: !S.ffmpeg, onclick: () => chooseReels(body, foot) }, icon("film"), reels.length ? "Make more reels" : "Choose reels");
+  if (!reels.length) {
+    body.replaceChildren(el("div", { class: "people-intro" },
+      el("h3", {}, "Turn your photos into vertical reels"),
+      el("p", {}, "Short 9:16 videos for Instagram, TikTok or Shorts. You choose which ones: Highlights, a person you named under People, a day of a trip, or one of your folders."),
+      el("p", {}, "Photos get a slow zoom and are cropped around the faces in them; videos give a 3 second clip. Claude picks 10 to 16 shots in a good order and writes a title and caption, following any note you give it."),
+      el("p", { class: "meta" }, S.ffmpeg ? "Nothing is made until you pick and press Make. Reels are silent on purpose: add a song in Instagram or TikTok, where the music is licensed."
+        : "Reels need ffmpeg. On Windows: winget install Gyan.FFmpeg. On a Mac: brew install ffmpeg. Then restart the photo sorter.")));
+    foot.replaceChildren(el("span", { class: "spacer" }), choose);
+    paintIcons($("overlay"));
+    return;
+  }
+  const v = Date.now();  // a reel made again keeps its number: skip the browser's cache
+  body.replaceChildren(el("div", { class: "reels-grid" }, reels.map(r => el("div", { class: "reel" },
+    el("video", { src: `/api/reel/${r.n}?v=${v}`, poster: `data/${r.cover}?v=${v}`, controls: true, preload: "none", playsinline: true }),
+    el("b", {}, r.title), el("small", { class: "meta" }, `${Math.round(r.seconds)}s · ${r.name}`),
+    r.caption ? el("p", { class: "caption" }, r.caption) : null,
+    el("div", { class: "reel-acts" },
+      r.caption ? el("button", { class: "mx-btn small ghost", onclick: () => navigator.clipboard.writeText(r.caption).then(() => toast("Caption copied")) }, "Copy caption") : null,
+      el("button", { class: "mx-btn small ghost", onclick: async () => {
+        if (!confirm(`Delete the reel "${r.title}"? The video file in the Reels folder is deleted too. Your photos are not touched.`)) return;
+        try { await api("/api/reels", { delete: r.n }); } catch (e) { return; }
+        S = await api("/api/state"); toast("Reel deleted"); openReels();
+      } }, "Delete"))))),
+    el("p", { class: "note people-note" }, "Silent on purpose: add a song in Instagram or TikTok. The files are in the sorted folder under Reels."));
+  foot.replaceChildren(el("button", { class: "mx-btn", onclick: () => api("/api/open", { folder: "Reels" }) }, icon("folder"), `Open in ${fileApp()}`),
+    el("span", { class: "spacer" }), choose);
+  paintIcons($("overlay"));
+}
+
+async function chooseReels(body, foot) {  // list what could be made; nothing starts until the person picks and presses Make
+  foot.replaceChildren();
+  if (!await runStep("reelplan", {}, "Looking at what reels your photos can make", body)) return;
+  const plan = await getJSON("reel_plan.json") || [];
+  const made = new Set((S.reels || []).map(r => r.key));
+  const picked = new Set();
+  const make = el("button", { class: "mx-btn solid", disabled: true }, icon("film"), "Make reels");
+  const refresh = () => {
+    make.disabled = !picked.size;
+    make.lastChild.textContent = picked.size ? `Make ${picked.size} reel${picked.size > 1 ? "s" : ""}` : "Pick at least one";
+  };
+  const groups = [["Highlights and people", p => p.kind === "highlights" || p.kind === "person"],
+                  ["Days", p => p.kind === "day"], ["Folders", p => p.kind === "folder"]];
+  const row = p => {
+    const box = el("input", { type: "checkbox", onchange: e => { e.target.checked ? picked.add(p.key) : picked.delete(p.key); refresh(); } });
+    return el("label", { class: "plan-row" }, box,
+      el("span", { class: "t" }, p.emoji ? `${p.emoji} ${p.title}` : p.title),
+      el("span", { class: "meta" }, [p.date, `${fmt(p.count)} files`].filter(Boolean).join(" · ")),
+      made.has(p.key) ? el("span", { class: "made", title: "Making it again replaces the one you have" }, "made") : null);
+  };
+  const note = el("textarea", { class: "field", rows: 2, maxlength: 400, placeholder: "Optional note for Claude, e.g. \"calm and cinematic, more landscapes, no selfies\"" });
+  const useClaude = el("input", { type: "checkbox", checked: !!S.claude_cli, disabled: !S.claude_cli, onchange: e => { note.disabled = !e.target.checked; } });
+  note.disabled = !useClaude.checked;
+  body.replaceChildren(el("div", { class: "plan" },
+    el("p", { class: "plan-lead" }, "Pick the reels you want. Nothing is made until you press Make."),
+    plan.length ? groups.map(([name, test]) => {
+      const items = plan.filter(test);
+      return items.length ? el("div", { class: "plan-group" }, el("h4", {}, name), items.map(row)) : null;
+    }) : el("p", { class: "mx-empty" }, "Not enough photos for a reel yet: each needs at least 10."),
+    el("label", { class: "plan-note" }, el("b", {}, "What should these reels feel like?"), note)));
+  make.onclick = async () => {
+    foot.replaceChildren();
+    if (await runStep("reels", { keys: [...picked], note: useClaude.checked ? note.value : "", claude: useClaude.checked }, "Making reels", body)) {
+      toast(`Made ${picked.size} reel${picked.size > 1 ? "s" : ""}, in the sorted folder under Reels.`);
+      if ($("overlay").contains(body)) openReels();
+    }
+  };
+  refresh();
+  foot.replaceChildren(el("button", { class: "mx-btn", onclick: openReels }, icon("left"), "Back"),
+    el("label", { class: "reel-opt" }, useClaude, " Claude picks shots and writes captions"), el("span", { class: "spacer" }), make);
+  paintIcons($("overlay"));
 }
 
 let lbKeys = () => {};
@@ -725,6 +947,8 @@ async function init() {
 $("go").onclick = sortWithClaude;
 $("btnNew").onclick = newSort;
 $("btnFolders").onclick = openFolders;
+$("btnPeople").onclick = openPeople;
+$("btnReels").onclick = openReels;
 $("btnOpen").onclick = () => api("/api/open", {}).catch(() => {});
 addEventListener("keydown", e => {
   if (e.target.matches("input, textarea, select") || $("overlay").children.length) return;
