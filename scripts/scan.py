@@ -1,10 +1,12 @@
-"""Step 1: inventory a photo folder (any folder, Google Takeout, Apple Photos export...).
+"""Step 1: inventory one or more photo folders (Google Takeout, Apple Photos export, a phone dump, a camera card...).
 
-  python scripts/scan.py "/path/to/photos"              # everything
-  python scripts/scan.py "/path/to/photos" --limit 200  # try a sample first
+  python scripts/scan.py "/path/to/photos"                      # one folder
+  python scripts/scan.py "/path/to/photos" "/path/to/gopro"     # several folders, sorted as one library
+  python scripts/scan.py "/path/to/photos" --limit 200          # try a sample first
 
 Records size, sha256, dimensions, video length and (for Google Takeout) the .json sidecar
 date/GPS for each file, and makes a 256px square preview in dashboard/data/thumbs/.
+Results are cached in work/cache/ by path, size and modified time, so scanning again is quick.
 Read-only on your photos.
 """
 import argparse, hashlib, json, os, random, re, shutil, subprocess, sys
@@ -20,22 +22,31 @@ except ImportError:
     pass
 
 sys.path.insert(0, os.path.dirname(__file__))
-from common import DATA, IMG, THUMBS, VID, save
+from common import CACHE, DATA, THUMBS, VID, load, norm, save, walk_media
 
 ap = argparse.ArgumentParser()
-ap.add_argument("source")
+ap.add_argument("sources", nargs="+")
 ap.add_argument("--limit", type=int, default=0, help="only scan a random sample of N files")
 args = ap.parse_args()
-src = os.path.expanduser(args.source)
-if not os.path.isdir(src):
-    sys.exit(f"Folder not found: {src}")
+sources = []
+for s in args.sources:
+    s = norm(s)
+    if not os.path.isdir(s):
+        sys.exit(f"Folder not found: {s}")
+    if s not in sources:
+        sources.append(s)
 
 HAS_FFMPEG = shutil.which("ffmpeg") and shutil.which("ffprobe")
 MINI = os.path.join(DATA, "mini")  # 72px copies for the animation, so hundreds can move smoothly
+CACHE_INDEX = os.path.join(CACHE, "index.json")
+CACHE_THUMBS = os.path.join(CACHE, "thumbs")
 for d in (THUMBS, MINI):
     if os.path.isdir(d):
         shutil.rmtree(d)
     os.makedirs(d)
+os.makedirs(CACHE_THUMBS, exist_ok=True)
+cache = load(CACHE_INDEX, {})
+MEDIA_KEYS = ("sha256", "w", "h", "duration", "phash", "error")
 
 
 def sidecar(path):
@@ -85,33 +96,48 @@ def video_info(path, thumb):
 
 
 def process(args):
-    i, path = args
+    i, (si, path) = args
     ext = os.path.splitext(path)[1].lower()
     kind = "video" if ext in VID else "photo"
+    st = os.stat(path)
     rec = {"id": i, "path": path, "name": os.path.basename(path), "ext": ext, "kind": kind,
-           "bytes": os.path.getsize(path), "sha256": sha(path)}
+           "bytes": st.st_size, "root": si}
     thumb = os.path.join(THUMBS, f"{i}.jpg")
+    hit = cache.get(path)
+    if not (hit and hit.get("bytes") == st.st_size and hit.get("mtime") == int(st.st_mtime) and hit.get("sha256")):
+        hit = None
+    cached_thumb = hit and os.path.join(CACHE_THUMBS, f"{hit['sha256']}.jpg")
+    if hit and os.path.exists(cached_thumb):
+        rec.update({k: hit[k] for k in MEDIA_KEYS if k in hit})
+        shutil.copyfile(cached_thumb, thumb)
+    else:
+        rec["sha256"] = hit["sha256"] if hit else sha(path)  # unchanged file: skip re-reading it all
+        try:
+            if kind == "video":
+                rec["w"], rec["h"], rec["duration"] = video_info(path, thumb)
+                if not os.path.exists(thumb):  # no ffmpeg: grey placeholder so the dashboard still works
+                    Image.new("RGB", (256, 256), (60, 60, 66)).save(thumb)
+            else:
+                with Image.open(path) as im:
+                    rec["w"], rec["h"] = im.size
+                    im.draft("RGB", (512, 512))
+                    square(ImageOps.exif_transpose(im)).save(thumb, quality=80)
+            with Image.open(thumb) as t:
+                rec["phash"] = str(imagehash.phash(t))
+        except Exception as e:  # unreadable file: keep it in the inventory, flag it
+            rec["error"] = str(e)[:200]
+            Image.new("RGB", (256, 256), (230, 228, 222)).save(thumb)
+        shutil.copyfile(thumb, os.path.join(CACHE_THUMBS, f"{rec['sha256']}.jpg"))
+        cache[path] = {"bytes": st.st_size, "mtime": int(st.st_mtime), **{k: rec[k] for k in MEDIA_KEYS if k in rec}}
     try:
-        if kind == "video":
-            rec["w"], rec["h"], rec["duration"] = video_info(path, thumb)
-            if not os.path.exists(thumb):  # no ffmpeg: grey placeholder so the dashboard still works
-                Image.new("RGB", (256, 256), (60, 60, 66)).save(thumb)
-        else:
-            with Image.open(path) as im:
-                rec["w"], rec["h"] = im.size
-                im.draft("RGB", (512, 512))
-                square(ImageOps.exif_transpose(im)).save(thumb, quality=80)
         with Image.open(thumb) as t:
-            rec["phash"] = str(imagehash.phash(t))
             t.convert("RGB").resize((72, 72)).save(os.path.join(MINI, f"{i}.jpg"), quality=72)
-    except Exception as e:  # unreadable file: keep it in the inventory, flag it
-        rec["error"] = str(e)[:200]
-        Image.new("RGB", (256, 256), (230, 228, 222)).save(thumb)
+    except Exception:
         Image.new("RGB", (72, 72), (230, 228, 222)).save(os.path.join(MINI, f"{i}.jpg"))
     sc = sidecar(path)
     if sc:
         try:
-            j = json.load(open(sc))
+            j = json.load(open(sc, encoding="utf-8"))
             rec["taken"] = int(j.get("photoTakenTime", {}).get("timestamp", 0)) or None
             g = j.get("geoData") or {}
             if g.get("latitude"):
@@ -121,14 +147,13 @@ def process(args):
     return rec
 
 
-files = sorted(os.path.join(dp, f) for dp, _, fs in os.walk(src) for f in fs
-               if os.path.splitext(f)[1].lower() in IMG | VID and not f.startswith("._"))
+files = walk_media(sources)
 if not files:
-    sys.exit("No photos or videos found in that folder.")
+    sys.exit("No photos or videos found in " + ("that folder." if len(sources) == 1 else "those folders."))
 if args.limit and args.limit < len(files):
     files = sorted(random.Random(0).sample(files, args.limit))
-print(f"Scanning {len(files)} files...", flush=True)
-if not HAS_FFMPEG and any(os.path.splitext(f)[1].lower() in VID for f in files):
+print(f"Scanning {len(files)} files in {len(sources)} folder{'s' if len(sources) > 1 else ''}...", flush=True)
+if not HAS_FFMPEG and any(os.path.splitext(f)[1].lower() in VID for _, f in files):
     print("  note: ffmpeg not installed, videos will get grey previews (Mac: brew install ffmpeg)")
 
 with ThreadPoolExecutor(8) as ex:
@@ -139,9 +164,11 @@ with ThreadPoolExecutor(8) as ex:
             print(f"PROGRESS {n} {len(files)}", flush=True)
         if n % 200 == 0:
             print(f"  {n}/{len(files)}", flush=True)
+            save(CACHE_INDEX, cache.copy())  # workers keep adding: save a snapshot
 
+save(CACHE_INDEX, cache)
 save(os.path.join(DATA, "inventory.json"), recs)
-save(os.path.join(DATA, "source.json"), {"source": src, "limit": args.limit})
+save(os.path.join(DATA, "source.json"), {"sources": sources, "source": sources[0], "limit": args.limit})
 bad = [r["name"] for r in recs if "error" in r]
 print(f"Done: {len(recs)} files ({sum(r['kind'] == 'video' for r in recs)} videos), "
       f"{sum(r['bytes'] for r in recs) / 1e9:.1f} GB" + (f", {len(bad)} unreadable: {bad[:5]}" if bad else ""))

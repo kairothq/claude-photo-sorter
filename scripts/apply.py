@@ -1,4 +1,7 @@
-"""Step 4: build the folders.  python scripts/apply.py "/where/to/put/Sorted"
+"""Step 4: build the folders.  python scripts/apply.py ["/where/to/put/Sorted"]
+
+All scanned folders go into ONE output folder (default: "<folder> (sorted)" for one folder,
+"Sorted photos" beside the first folder for several).
 
 Reads labels from work/labels/*.json (Claude) and/or work/jev.json (Jev).
 If both exist: Jev's answer wins when it is >= 70% confident, otherwise Claude's.
@@ -9,16 +12,15 @@ Originals are never moved, renamed or deleted. Also writes sorted.csv and duplic
 import csv, glob, os, shutil, subprocess, sys
 
 sys.path.insert(0, os.path.dirname(__file__))
-from common import CATEGORIES, DATA, JEV_OUT, LABELS, WORK, categories, load, save
+from common import CATEGORIES, DATA, JEV_OUT, LABELS, WORK, categories, default_dest, inside, load, save, sources_of
 
 OVERRIDES = os.path.join(WORK, "overrides.json")
-src_dir = load(os.path.join(DATA, "source.json"), {}).get("source", "")
-default = os.path.join(os.path.dirname(src_dir.rstrip("/")), os.path.basename(src_dir.rstrip("/")) + " (sorted)") if src_dir else ""
-dest = os.path.expanduser(sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] else default)
+sources = sources_of(load(os.path.join(DATA, "source.json"), {}))
+dest = os.path.expanduser(sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] else default_dest(sources))
 if not dest:
     sys.exit('Usage: python scripts/apply.py "/where/to/put/Sorted"')
-if src_dir and os.path.abspath(dest).startswith(os.path.abspath(src_dir) + os.sep):
-    sys.exit("Put the sorted folders outside the photos folder, or the next scan would count them twice.")
+if any(inside(dest, s) for s in sources):
+    sys.exit("Put the sorted folders outside your photo folders, or the next scan would count them twice.")
 recs = load(os.path.join(DATA, "inventory.json"))
 cats = {c["key"]: c for c in categories()}
 dupes = load(os.path.join(DATA, "dupes.json"), [])
@@ -61,13 +63,18 @@ byid = {r["id"]: r for r in recs}
 def copy(src, dst):
     if sys.platform == "darwin" and subprocess.run(["cp", "-c", "-p", src, dst], capture_output=True).returncode == 0:
         return
+    try:  # same disk elsewhere: hard link, instant and no extra space; original stays untouched
+        os.link(src, dst)
+        return
+    except OSError:
+        pass
     shutil.copy2(src, dst)
 
 
 os.makedirs(dest, exist_ok=True)
 old = os.path.join(dest, "sorted.csv")
 if os.path.exists(old):  # rebuilding: remove only the copies this tool made last time
-    with open(old) as f:
+    with open(old, encoding="utf-8") as f:
         for row in csv.DictReader(f):
             p = os.path.join(dest, row["file"])
             if os.path.isfile(p):
@@ -75,8 +82,8 @@ if os.path.exists(old):  # rebuilding: remove only the copies this tool made las
     for d, subdirs, files in os.walk(dest, topdown=False):
         if d != dest and not os.listdir(d):
             os.rmdir(d)
-with open(os.path.join(dest, "sorted.csv"), "w", newline="") as fc, \
-     open(os.path.join(dest, "duplicates.csv"), "w", newline="") as fd:
+with open(os.path.join(dest, "sorted.csv"), "w", newline="", encoding="utf-8") as fc, \
+     open(os.path.join(dest, "duplicates.csv"), "w", newline="", encoding="utf-8") as fd:
     wc, wd = csv.writer(fc), csv.writer(fd)
     wc.writerow(["file", "folder", "original_path"])
     wd.writerow(["duplicate", "kept_copy", "type", "duplicate_path", "kept_path"])

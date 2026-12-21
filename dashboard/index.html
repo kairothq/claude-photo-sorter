@@ -15,6 +15,7 @@
   <span class="mx-pill" id="pill"><span class="dot"></span><span id="pilltext">Loading</span></span>
   <span class="spacer"></span>
   <button class="mx-icon" id="theme" aria-label="Switch to dark mode"></button>
+  <div class="who" id="who" hidden></div>
   <button class="mx-btn" id="btnNew" hidden><i data-icon="plus"></i>New sort</button>
   <button class="mx-btn solid" id="go"><i data-icon="play"></i><span>Sort with Claude</span></button>
 </header>
@@ -24,7 +25,9 @@
     <h1>Sorting my camera roll</h1>
     <span class="mx-count" id="total" hidden>0</span>
     <span class="mx-sub" id="source"></span>
+    <div class="mx-chips sub" id="sources" role="group" aria-label="Show files from" hidden></div>
     <span class="spacer"></span>
+    <div class="mx-seg tabs" id="tabs" role="tablist" aria-label="View" hidden></div>
     <button class="mx-btn small" id="btnFolders"><i data-icon="pencil"></i>Edit folders</button>
     <button class="mx-btn small" id="btnOpen" hidden><i data-icon="folder"></i>Open sorted folder</button>
   </div>
@@ -47,11 +50,14 @@
         <div class="big"><span id="bigN">0</span> sorted</div>
         <div class="mx-sub">into <b id="bigF">0 folders</b> with one prompt</div>
         <div class="chips"><span class="chip" id="chipD"></span><span class="chip" id="chipS"></span></div>
+        <div class="suggest" id="suggest"></div>
       </div>
       <div class="panel" id="panel"></div>
     </div>
     <div class="col right"><div class="col-h"><span>Videos</span><em id="vcount">0</em></div><div class="cards" id="videos"></div></div>
   </section>
+
+  <section class="pane" id="pane" aria-live="polite"></section>
 </main>
 
 <div id="sphere"></div>
