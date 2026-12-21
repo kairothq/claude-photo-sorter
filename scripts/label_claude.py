@@ -61,9 +61,9 @@ def run(n, batch):
         if attempt:
             time.sleep(8 * attempt)
         try:
-            r = subprocess.run([claude, "-p", prompt, "--model", MODEL, "--allowedTools", "Read", "--strict-mcp-config",
+            r = subprocess.run([claude, "-p", "--model", MODEL, "--allowedTools", "Read", "--strict-mcp-config",
                                 "--setting-sources", "project", "--no-session-persistence", "--output-format", "json"],
-                               cwd=WORK, capture_output=True, text=True, timeout=900)
+                               input=prompt, cwd=WORK, capture_output=True, text=True, encoding="utf-8", timeout=900)
         except subprocess.TimeoutExpired:
             why = "took longer than 15 minutes"
             continue
@@ -81,7 +81,7 @@ def run(n, batch):
             save(out, labels)
             return n, len(labels), res.get("total_cost_usd", 0) or 0, f"{time.time() - t0:.0f}s" + (f", try {attempt + 1}" if attempt else "")
         why = " ".join(text.split())[:160] or (r.stderr or "").strip()[:160] or "empty answer"
-        with open(os.path.join(WORK, f"claude_failed_{n:02d}.txt"), "w") as f:  # keep the raw answer for debugging
+        with open(os.path.join(WORK, f"claude_failed_{n:02d}.txt"), "w", encoding="utf-8") as f:  # keep the raw answer for debugging
             f.write(r.stdout or r.stderr or "")
         print(f"  batch {n + 1}: try {attempt + 1} gave no usable labels ({why}), retrying", flush=True)
     raise RuntimeError(f"batch {n + 1} failed after 4 tries: {why}")

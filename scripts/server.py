@@ -10,7 +10,9 @@ import glob, hashlib, io, json, mimetypes, os, random, re, shutil, subprocess, s
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(__file__))
-from common import CATEGORIES, DATA, IMG, JEV_OUT, LABELS, ROOT, VID, WORK, load, save
+from common import (CATEGORIES, DATA, IMG, JEV_OUT, LABELS, ROOT, VID, WORK, categories_fingerprint, default_dest,
+                    inside, load, norm, save, skip_dir, sources_of, taken)
+import jev
 
 PORT = int(os.environ.get("PORT", 8765))
 DASH = os.path.join(ROOT, "dashboard")
@@ -23,10 +25,115 @@ job = {"step": None, "running": False, "log": [], "code": None, "phase": None, "
 
 
 def has_jev_key():
-    if os.environ.get("JEV_KEY") or os.environ.get("TYPESAFE_API_KEY"):
-        return True
-    env = os.path.join(ROOT, ".env")
-    return os.path.exists(env) and bool(re.search(r"^(JEV_KEY|TYPESAFE_API_KEY)=\S", open(env).read(), re.M))
+    return bool(jev.find_key())
+
+
+HL = os.path.join(DATA, "highlights.json")
+DATES = os.path.join(WORK, "dates.json")
+dates_job = {"running": False, "done": 0, "total": 0}
+
+
+def highlights_summary():
+    h = load(HL)
+    if not h:
+        return None
+    its = h.get("items", [])
+    return {"clips": len(its), "kept": sum(1 for c in its if c.get("keep", True)), "videos": h.get("videos", 0),
+            "minutes": h.get("minutes", 0), "cut": h.get("cut"), "made": h.get("made"),
+            "jev": sum(1 for c in its if c.get("by") == "jev")}
+
+
+def dates():
+    """When each file was taken, {id: "YYYY-MM-DDTHH:MM"}. Read once per file (by fingerprint) in the background."""
+    inv = load(os.path.join(DATA, "inventory.json"), [])
+    cache = load(DATES, {})
+    out = {str(r["id"]): cache[r["sha256"]] for r in inv if r.get("sha256") in cache}
+    todo = [r for r in inv if r.get("sha256") not in cache]
+    if todo and not dates_job["running"]:
+        def body():
+            from concurrent.futures import ThreadPoolExecutor
+            dates_job.update(running=True, done=0, total=len(todo))
+            try:
+                with ThreadPoolExecutor(8) as ex:
+                    for n, (r, t) in enumerate(zip(todo, ex.map(taken, todo)), 1):
+                        cache[r["sha256"]] = t.strftime("%Y-%m-%dT%H:%M") if t else None
+                        dates_job["done"] = n
+                        if n % 100 == 0:
+                            save(DATES, dict(cache))
+                save(DATES, cache)
+            finally:
+                dates_job["running"] = False
+        threading.Thread(target=body, daemon=True).start()
+    return {"ready": not todo, "done": dates_job["done"], "total": dates_job["total"] or len(todo), "dates": out}
+
+
+def edit_highlights(body):
+    h = load(HL) or {}
+    ids = set(body.get("ids") or [])
+    cats = {c["key"]: c for c in load(CATEGORIES, [])}
+    if "key" in body and (body["key"] not in cats or cats[body["key"]]["kind"] != "video"):
+        raise ValueError("Pick one of your video folders.")
+    for c in h.get("items", []):
+        if c["id"] in ids:
+            if "keep" in body:
+                c["keep"] = bool(body["keep"])
+            if "key" in body:
+                c["key"], c["by"] = body["key"], "hand"
+    save(HL, h)
+
+
+EX = os.path.join(WORK, "extras")
+EX_LOCAL, EX_AI, EX_EDITS = (os.path.join(EX, f) for f in ("local.json", "ai.json", "edits.json"))
+
+
+def extras():
+    """Per file: orientation and GPS (local), keeper, caption, tags, thumbnail, shot, privacy (Claude),
+    with the person's own changes on top. {id: {...}}"""
+    inv = load(os.path.join(DATA, "inventory.json"), [])
+    loc, ai, ed = load(EX_LOCAL, {}), load(EX_AI, {}), load(EX_EDITS, {})
+    out = {}
+    for r in inv:
+        sha = r.get("sha256")
+        e = dict(loc.get(sha) or {})
+        if sha in ai:
+            e.update(ai[sha])
+        mine = ed.get(sha) or {}
+        if mine.get("k"):
+            e["k"], e["by"] = mine["k"], "hand"
+            if mine["k"] == "good":
+                e.pop("why", None)
+        if mine.get("pok"):
+            e.pop("p", None)
+        if e:
+            out[str(r["id"])] = e
+    return out
+
+
+def extras_summary():
+    inv = load(os.path.join(DATA, "inventory.json"), [])
+    shas = {r.get("sha256") for r in inv}
+    loc, ai = load(EX_LOCAL, {}), load(EX_AI, {})
+    return {"files": len(inv), "local": len(shas & set(loc)), "ai": len(shas & set(ai))}
+
+
+def edit_extras(body):
+    inv = {str(r["id"]): r.get("sha256") for r in load(os.path.join(DATA, "inventory.json"), [])}
+    ed = load(EX_EDITS, {})
+    if "k" in body and body["k"] not in ("good", "ok", "skip", None):
+        raise ValueError("Pick Best, OK or Skip.")
+    for i in body.get("ids") or []:
+        sha = inv.get(str(i))
+        if not sha:
+            continue
+        e = ed.setdefault(sha, {})
+        if "k" in body:
+            if body["k"]:
+                e["k"] = body["k"]
+            else:
+                e.pop("k", None)
+        if "pok" in body:
+            e["pok"] = bool(body["pok"])
+    save(EX_EDITS, ed)
 
 
 def state():
@@ -35,7 +142,11 @@ def state():
     claude_files = glob.glob(os.path.join(LABELS, "*.json"))
     return {
         "categories": load(CATEGORIES, []),
-        "source": src.get("source"), "limit": src.get("limit"), "sorted": src.get("sorted"),
+        "source": src.get("source"), "sources": sources_of(src), "limit": src.get("limit"), "sorted": src.get("sorted"),
+        "suggest_fp": categories_fingerprint(load(CATEGORIES, [])),
+        "has_suggestions": os.path.exists(os.path.join(DATA, "suggestions.json")),
+        "highlights": highlights_summary(),
+        "extras": extras_summary(),
         "files": len(inv), "bytes": sum(r["bytes"] for r in inv),
         "steps": {
             "scan": bool(inv),
@@ -66,15 +177,12 @@ def live_labels():
 
 def clear_library():
     """A new folder (or sample size) means the old labels no longer match."""
-    for f in (os.path.join(DATA, "labels.json"), os.path.join(DATA, "dupes.json"), JEV_OUT, OVERRIDES):
+    for f in (os.path.join(DATA, "labels.json"), os.path.join(DATA, "dupes.json"), os.path.join(DATA, "suggestions.json"),
+              JEV_OUT, OVERRIDES):
         if os.path.exists(f):
             os.remove(f)
     for d in (LABELS, os.path.join(WORK, "sheets")):
         shutil.rmtree(d, ignore_errors=True)
-
-
-def categories_fingerprint():
-    return hashlib.sha1(open(CATEGORIES, "rb").read()).hexdigest()[:12]
 
 
 def stream(cmd):
@@ -106,20 +214,35 @@ def run_phase(name, cmd):
     return code
 
 
+def clean_sources(args):
+    raw = args.get("sources") or ([args["source"]] if args.get("source") else [])
+    out = []
+    for s in raw:
+        s = norm(s or "")
+        if s and s not in out:
+            out.append(s)
+    return out
+
+
 def sort_all(args):
-    source = (args.get("source") or "").strip().rstrip("/")
-    dest = (args.get("dest") or "").strip()
+    sources = clean_sources(args)
+    dest = norm(args.get("dest") or "") if (args.get("dest") or "").strip() else ""
     limit = int(args.get("limit") or 0)
     labeler = args.get("labeler") or "claude"
-    if not source or not os.path.isdir(os.path.expanduser(source)):
+    if not sources:
         raise ValueError("Choose the folder with your photos first.")
+    missing = [s for s in sources if not os.path.isdir(s)]
+    if missing:
+        raise ValueError(f"This folder is gone: {missing[0]}")
+    if dest and any(inside(dest, s) for s in sources):
+        raise ValueError("Put the sorted copies outside your photo folders.")
     if labeler == "claude" and not shutil.which("claude"):
         raise ValueError("Claude Code is not installed, so it can't label the photos. Install it, or use Jev under Advanced.")
     if labeler == "jev" and not has_jev_key():
         raise ValueError("Add JEV_KEY=your-key to a .env file in this folder to use Jev.")
     src = load(os.path.join(DATA, "source.json"), {})
     have = os.path.exists(os.path.join(DATA, "inventory.json"))
-    need_scan = not have or src.get("source") != os.path.expanduser(source) or int(src.get("limit") or 0) != limit
+    need_scan = not have or sources_of(src) != sources or int(src.get("limit") or 0) != limit
     phases = (["scan"] if need_scan else []) + ["dupes", "label", "apply"]
 
     def body():
@@ -127,7 +250,7 @@ def sort_all(args):
             job.update(running=False, code=code)
         if need_scan:
             clear_library()
-            if run_phase("scan", [os.path.join(SCRIPTS, "scan.py"), source] + (["--limit", str(limit)] if limit else [])):
+            if run_phase("scan", [os.path.join(SCRIPTS, "scan.py"), *sources] + (["--limit", str(limit)] if limit else [])):
                 return fail(1)
         if run_phase("dupes", [os.path.join(SCRIPTS, "dupes.py")]):
             return fail(1)
@@ -152,8 +275,11 @@ def sort_all(args):
 
 def run_single(step, args):
     cmds = {
-        "scan": ["scan.py", args.get("source", "")] + (["--limit", str(args["limit"])] if args.get("limit") else []),
+        "scan": ["scan.py", *clean_sources(args)] + (["--limit", str(args["limit"])] if args.get("limit") else []),
+        "suggest": ["suggest.py"],
         "dupes": ["dupes.py"], "estimate": ["label_jev.py", "--estimate"], "jev": ["label_jev.py"],
+        "hl_find": ["highlights.py", "find"], "hl_label": ["highlights.py", "label"], "hl_cut": ["highlights.py", "cut"],
+        "ex_local": ["extras.py", "local"], "ex_claude": ["extras.py", "claude"], "ex_redo": ["extras.py", "claude", "--redo"],
         "claude": ["label_claude.py"], "apply": ["apply.py", args.get("dest", "")],
     }
     if step not in cmds:
@@ -167,14 +293,10 @@ def run_single(step, args):
     start_job(step, [step], body)
 
 
-def peek(source):
-    """Count what is in a folder and make a few tiny previews, right after it is picked."""
-    source = os.path.expanduser(source.strip().rstrip("/"))
-    if not os.path.isdir(source):
-        raise ValueError("That folder does not exist.")
+def count_folder(source):
     photos, videos, size, pics = 0, 0, 0, []
     for dp, dirs, fs in os.walk(source):
-        dirs[:] = [d for d in dirs if not d.startswith(".") and not d.endswith(" (sorted)")]
+        dirs[:] = [d for d in dirs if not skip_dir(dp, d)]
         for f in fs:
             ext = os.path.splitext(f)[1].lower()
             if f.startswith("._"):
@@ -191,6 +313,24 @@ def peek(source):
                 size += os.path.getsize(os.path.join(dp, f))
             except OSError:
                 pass
+    return photos, videos, size, pics
+
+
+def peek(sources):
+    """Count what is in each picked folder and make a few tiny previews, right after a folder is added."""
+    sources = clean_sources({"sources": sources})
+    for s in sources:
+        if not os.path.isdir(s):
+            raise ValueError(f"That folder does not exist: {s}")
+    for a in sources:  # a folder inside another would be counted twice
+        for b in sources:
+            if a != b and inside(a, b):
+                raise ValueError(f"{os.path.basename(a)} is already inside {os.path.basename(b)}.")
+    folders, pics = [], []
+    for s in sources:
+        ph, vi, by, pc = count_folder(s)
+        folders.append({"source": s, "photos": ph, "videos": vi, "bytes": by})
+        pics += pc
     shutil.rmtree(PEEK, ignore_errors=True)
     os.makedirs(PEEK)
     from PIL import Image, ImageOps
@@ -211,8 +351,9 @@ def peek(source):
                 out.append(f"peek/{i}.jpg?{stamp}")
         except Exception:
             pass
-    return {"source": source, "photos": photos, "videos": videos, "bytes": size, "previews": out,
-            "suggested_dest": source + " (sorted)"}
+    return {"sources": sources, "folders": folders, "photos": sum(f["photos"] for f in folders),
+            "videos": sum(f["videos"] for f in folders), "bytes": sum(f["bytes"] for f in folders),
+            "previews": out, "suggested_dest": default_dest(sources)}
 
 
 def open_path(path, reveal=False):
@@ -225,7 +366,15 @@ def open_path(path, reveal=False):
 
 
 def pick_folder(prompt):
-    """Native macOS folder picker, shown in front of the browser."""
+    """Native folder picker (macOS and Windows), shown in front of the browser."""
+    if sys.platform.startswith("win"):
+        prompt = prompt.replace("'", "")[:120]
+        ps = ("Add-Type -AssemblyName System.Windows.Forms;"
+              "$o = New-Object System.Windows.Forms.Form -Property @{TopMost=$true; ShowInTaskbar=$false};"
+              f"$d = New-Object System.Windows.Forms.FolderBrowserDialog -Property @{{Description='{prompt}'; UseDescriptionForTitle=$true}};"
+              "if ($d.ShowDialog($o) -eq 'OK') { [Console]::OutputEncoding=[Text.Encoding]::UTF8; $d.SelectedPath }")
+        r = subprocess.run(["powershell", "-NoProfile", "-STA", "-Command", ps], capture_output=True, text=True, encoding="utf-8")
+        return r.stdout.strip() or None
     if sys.platform != "darwin":
         return None
     prompt = prompt.replace('"', "'")[:120]
@@ -263,6 +412,10 @@ class H(SimpleHTTPRequestHandler):
             return self.send_json(state())
         if u.path == "/api/labels":
             return self.send_json(live_labels())
+        if u.path == "/api/dates":
+            return self.send_json(dates())
+        if u.path == "/api/extras":
+            return self.send_json(extras())
         m = re.match(r"^/api/file/(\d+)$", u.path)
         if m:
             return self.send_original(int(m.group(1)))
@@ -334,7 +487,7 @@ class H(SimpleHTTPRequestHandler):
             elif p == "/api/run":
                 run_single(body.get("step"), body)
             elif p == "/api/peek":
-                return self.send_json(peek(body.get("source", "")))
+                return self.send_json(peek(body.get("sources") or [body.get("source", "")]))
             elif p == "/api/categories":
                 cats = body["categories"]
                 keys = [c["key"] for c in cats]
@@ -362,6 +515,20 @@ class H(SimpleHTTPRequestHandler):
                     open_path(path if os.path.isdir(path) else src["sorted"])
                 else:
                     raise ValueError("Sort first, then the folders can be opened.")
+            elif p == "/api/highlights/edit":
+                edit_highlights(body)
+            elif p == "/api/extras/edit":
+                edit_extras(body)
+            elif p == "/api/jev-key":
+                jev.save_key(body.get("key"))
+            elif p == "/api/open-highlights":
+                h = load(HL) or {}
+                if not h.get("cut") or not os.path.isdir(h["cut"]):
+                    raise ValueError("Save the clips first, then the folder can be opened.")
+                sub = os.path.join(h["cut"], body.get("folder") or "")
+                open_path(sub if body.get("folder") and os.path.isdir(sub) and inside(sub, h["cut"]) else h["cut"])
+            elif p == "/api/suggest":
+                run_single("suggest", {})
             elif p == "/api/pick":
                 return self.send_json({"path": pick_folder(body.get("prompt") or "Choose the folder with your photos")})
             else:
