@@ -10,14 +10,14 @@ import glob, hashlib, io, json, mimetypes, os, random, re, shutil, subprocess, s
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(__file__))
-from common import CATEGORIES, DATA, IMG, JEV_OUT, LABELS, ROOT, VID, WORK, load, save
+from common import CATEGORIES, DATA, IMG, JEV_OUT, LABELS, OVERRIDES, ROOT, VID, clear_library, load, save
 
 PORT = int(os.environ.get("PORT", 8765))
 DASH = os.path.join(ROOT, "dashboard")
 PEEK = os.path.join(DASH, "peek")
-OVERRIDES = os.path.join(WORK, "overrides.json")
 SCRIPTS = os.path.join(ROOT, "scripts")
 PY = sys.executable
+HOSTS = {f"127.0.0.1:{PORT}", f"localhost:{PORT}"}
 job = {"step": None, "running": False, "log": [], "code": None, "phase": None, "phases": [], "done": 0, "total": 0,
        "started": None, "phase_started": None, "timings": {}}
 
@@ -62,15 +62,6 @@ def live_labels():
         if "key" in v and (v.get("confidence", 0) >= 0.7 or k not in out):
             out[k] = v["key"]
     return out
-
-
-def clear_library():
-    """A new folder (or sample size) means the old labels no longer match."""
-    for f in (os.path.join(DATA, "labels.json"), os.path.join(DATA, "dupes.json"), JEV_OUT, OVERRIDES):
-        if os.path.exists(f):
-            os.remove(f)
-    for d in (LABELS, os.path.join(WORK, "sheets")):
-        shutil.rmtree(d, ignore_errors=True)
 
 
 def categories_fingerprint():
@@ -257,7 +248,21 @@ class H(SimpleHTTPRequestHandler):
             self.send_header("Cache-Control", "no-store")
         super().end_headers()
 
+    def foreign_host(self):
+        """A web page can point its own domain at 127.0.0.1 (DNS rebinding) and then read this API as if it
+        were that site. Browsers always send the name they used in Host, so only answer to our own."""
+        if self.headers.get("Host") in HOSTS:
+            return False
+        self.send_error(403, "Open the photo sorter at http://127.0.0.1:%d" % PORT)
+        return True
+
+    def do_HEAD(self):
+        if not self.foreign_host():
+            super().do_HEAD()
+
     def do_GET(self):
+        if self.foreign_host():
+            return
         u = urllib.parse.urlparse(self.path)
         if u.path == "/api/state":
             return self.send_json(state())
@@ -298,10 +303,19 @@ class H(SimpleHTTPRequestHandler):
         start, end = 0, size - 1
         rng = self.headers.get("Range")
         if rng:
-            m = re.match(r"bytes=(\d*)-(\d*)", rng)
-            if m:
-                start = int(m.group(1) or 0)
+            m = re.match(r"bytes=(\d*)-(\d*)$", rng.strip())
+            if m and m.group(1):
+                start = int(m.group(1))
                 end = min(int(m.group(2)) if m.group(2) else size - 1, size - 1)
+            elif m and m.group(2):  # "bytes=-500": the last 500 bytes
+                start = max(size - int(m.group(2)), 0)
+            else:  # a form we don't handle (several ranges): send the whole file
+                rng = None
+            if rng and start > end:
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{size}")
+                self.end_headers()
+                return
         self.send_response(206 if rng else 200)
         self.send_header("Content-Type", ctype)
         self.send_header("Accept-Ranges", "bytes")
@@ -323,6 +337,8 @@ class H(SimpleHTTPRequestHandler):
                 pass
 
     def do_POST(self):
+        if self.foreign_host():
+            return
         if self.headers.get("Origin") not in (None, f"http://127.0.0.1:{PORT}", f"http://localhost:{PORT}"):
             return self.send_json({"error": "forbidden"}, 403)  # only this page may call the API
         n = int(self.headers.get("Content-Length", 0) or 0)
@@ -345,12 +361,26 @@ class H(SimpleHTTPRequestHandler):
                 save(CATEGORIES, cats)
                 save(os.path.join(DATA, "categories.json"), cats)
             elif p == "/api/move":
+                i, key = int(body["id"]), body["key"]
+                inv = load(os.path.join(DATA, "inventory.json"), [])
+                size_of = {r["id"]: r["bytes"] for r in inv}
+                rec = next((r for r in inv if r["id"] == i), None)
+                cat = next((c for c in load(CATEGORIES, []) if c["key"] == key), None)
+                if not rec or not cat or cat["kind"] != rec["kind"]:
+                    raise ValueError("That folder doesn't fit this file.")
                 ov = load(OVERRIDES, {})
-                ov[str(body["id"])] = body["key"]
+                ov[str(i)] = key
                 save(OVERRIDES, ov)
                 labels = load(os.path.join(DATA, "labels.json"), {})
-                labels[str(body["id"])] = body["key"]
+                labels[str(i)] = key
                 save(os.path.join(DATA, "labels.json"), labels)
+                dupes_path = os.path.join(DATA, "dupes.json")
+                dupes = load(dupes_path)
+                if dupes and any(i in g["dupes"] for g in dupes):  # moved out of _Review: no longer a duplicate
+                    for g in dupes:
+                        g["dupes"] = [d for d in g["dupes"] if d != i]
+                        g["freed"] = sum(size_of.get(d, 0) for d in g["dupes"])
+                    save(dupes_path, [g for g in dupes if g["dupes"]])
             elif p == "/api/open":
                 src = load(os.path.join(DATA, "source.json"), {})
                 if body.get("id") is not None:

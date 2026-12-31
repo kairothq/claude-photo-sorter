@@ -5,6 +5,7 @@ Your original photos are only ever read, never changed.
 """
 import json
 import os
+import shutil
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA = os.path.join(ROOT, "dashboard", "data")
@@ -13,6 +14,7 @@ WORK = os.path.join(ROOT, "work")
 LABELS = os.path.join(WORK, "labels")      # Claude writes one JSON per batch here
 JEV_OUT = os.path.join(WORK, "jev.json")   # Jev labels (optional)
 CATEGORIES = os.path.join(ROOT, "categories.json")
+OVERRIDES = os.path.join(WORK, "overrides.json")  # moves made by hand in the dashboard
 
 IMG = {".jpg", ".jpeg", ".png", ".heic", ".heif", ".webp", ".gif", ".bmp", ".tif", ".tiff"}
 VID = {".mov", ".mp4", ".m4v", ".3gp", ".avi", ".mkv", ".webm"}
@@ -38,3 +40,13 @@ def categories():
     for kind in ("photo", "video"):
         assert any(c["kind"] == kind for c in cats), f"categories.json needs at least one {kind} folder"
     return cats
+
+
+def clear_library():
+    """Ids are positions in the file list, so after a new scan the old labels, duplicates,
+    contact sheets and hand moves point at the wrong files. Remove them."""
+    for f in (os.path.join(DATA, "labels.json"), os.path.join(DATA, "dupes.json"), JEV_OUT, OVERRIDES):
+        if os.path.exists(f):
+            os.remove(f)
+    for d in (LABELS, os.path.join(WORK, "sheets")):
+        shutil.rmtree(d, ignore_errors=True)

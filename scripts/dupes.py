@@ -7,11 +7,10 @@ Also writes work/duplicates.jpg so you can eyeball the groups before trusting th
 """
 import os, sys
 
-import imagehash
 from PIL import Image, ImageChops, ImageDraw
 
 sys.path.insert(0, os.path.dirname(__file__))
-from common import DATA, THUMBS, WORK, load, save
+from common import DATA, OVERRIDES, THUMBS, WORK, load, save
 
 recs = load(os.path.join(DATA, "inventory.json"))
 parent = {r["id"]: r["id"] for r in recs}
@@ -47,30 +46,57 @@ def pixels_differ(a, b):
     return changed / (A.width * A.height) > 0.004
 
 
-hashed = [(r["id"], r["kind"], imagehash.hex_to_hash(r["phash"])) for r in recs if r.get("phash") and "error" not in r]
-for i in range(len(hashed)):
-    if i % 50 == 0:
-        print(f"PROGRESS {i} {len(hashed)}", flush=True)
-    for j in range(i + 1, len(hashed)):
-        a, b = hashed[i], hashed[j]
-        if a[1] != b[1] or a[2] - b[2] > 4:
-            continue
-        if byid[a[0]]["ext"] == ".png" and byid[b[0]]["ext"] == ".png" and byid[a[0]]["sha256"] != byid[b[0]]["sha256"] \
-                and pixels_differ(a[0], b[0]):
-            continue
-        union(a[0], b[0])
+MAX_DIST = 4  # perceptual hash bits that may differ
+
+
+def close_pairs(hashed):
+    """Every pair of the same kind whose hashes differ in <= MAX_DIST bits, without comparing all pairs.
+    Split each hash into MAX_DIST + 1 pieces: two hashes that differ in at most MAX_DIST bits
+    must have at least one piece exactly the same, so only files sharing a piece are compared."""
+    bits = max((len(h) * 4 for _, _, h in hashed), default=64)
+    cuts = [bits * k // (MAX_DIST + 1) for k in range(MAX_DIST + 2)]
+    buckets = {}
+    for i, kind, h in hashed:
+        x = int(h, 16)
+        for k in range(MAX_DIST + 1):
+            piece = (x >> cuts[k]) & ((1 << (cuts[k + 1] - cuts[k])) - 1)
+            buckets.setdefault((kind, k, piece), []).append((i, x))
+    seen = set()
+    for members in buckets.values():
+        for a in range(len(members)):
+            for b in range(a + 1, len(members)):
+                (i, x), (j, y) = members[a], members[b]
+                if (i, j) not in seen and bin(x ^ y).count("1") <= MAX_DIST:
+                    seen.add((i, j))
+                    yield i, j
+
+
+hashed = [(r["id"], r["kind"], r["phash"]) for r in recs if r.get("phash") and "error" not in r]
+pairs = sorted(close_pairs(hashed))
+for n, (a, b) in enumerate(pairs):
+    if n % 50 == 0:
+        print(f"PROGRESS {n} {len(pairs)}", flush=True)
+    if byid[a]["ext"] == ".png" and byid[b]["ext"] == ".png" and byid[a]["sha256"] != byid[b]["sha256"] \
+            and pixels_differ(a, b):
+        continue
+    union(a, b)
+print(f"PROGRESS {len(pairs)} {len(pairs)}", flush=True)
 
 groups = {}
 for r in recs:
     groups.setdefault(find(r["id"]), []).append(r)
+moved = {int(k) for k in load(OVERRIDES, {})}  # put in a folder by hand in the dashboard: no longer a duplicate
 out = []
 for g in groups.values():
     if len(g) < 2:
         continue
     g.sort(key=lambda r: (-r["bytes"], len(r["name"])))
-    out.append({"keep": g[0]["id"], "dupes": [r["id"] for r in g[1:]],
+    extra = [r for r in g[1:] if r["id"] not in moved]
+    if not extra:
+        continue
+    out.append({"keep": g[0]["id"], "dupes": [r["id"] for r in extra],
                 "type": "exact" if len({r["sha256"] for r in g}) == 1 else "near",
-                "freed": sum(r["bytes"] for r in g[1:])})
+                "freed": sum(r["bytes"] for r in extra)})
 save(os.path.join(DATA, "dupes.json"), out)
 
 # contact sheet: one row per group, keeper first
