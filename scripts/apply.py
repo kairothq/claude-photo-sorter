@@ -9,15 +9,14 @@ Originals are never moved, renamed or deleted. Also writes sorted.csv and duplic
 import csv, glob, os, shutil, subprocess, sys
 
 sys.path.insert(0, os.path.dirname(__file__))
-from common import CATEGORIES, DATA, JEV_OUT, LABELS, WORK, categories, load, save
+from common import CATEGORIES, DATA, JEV_OUT, LABELS, OVERRIDES, categories, load, save
 
-OVERRIDES = os.path.join(WORK, "overrides.json")
 src_dir = load(os.path.join(DATA, "source.json"), {}).get("source", "")
 default = os.path.join(os.path.dirname(src_dir.rstrip("/")), os.path.basename(src_dir.rstrip("/")) + " (sorted)") if src_dir else ""
 dest = os.path.expanduser(sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] else default)
 if not dest:
     sys.exit('Usage: python scripts/apply.py "/where/to/put/Sorted"')
-if src_dir and os.path.abspath(dest).startswith(os.path.abspath(src_dir) + os.sep):
+if src_dir and (os.path.abspath(dest) + os.sep).startswith(os.path.abspath(src_dir) + os.sep):
     sys.exit("Put the sorted folders outside the photos folder, or the next scan would count them twice.")
 recs = load(os.path.join(DATA, "inventory.json"))
 cats = {c["key"]: c for c in categories()}
@@ -30,6 +29,7 @@ jev = load(JEV_OUT, {})
 if not claude and not jev:
     sys.exit("No labels yet. Label the files first (Claude: work/labels/*.json, or Jev: scripts/label_jev.py).")
 
+byid = {r["id"]: r for r in recs}
 labels, fixed, missing = {}, 0, 0
 for r in recs:
     k = str(r["id"])
@@ -44,8 +44,9 @@ for r in recs:
         pick = fallback
     labels[k] = pick
 
-for k, v in load(OVERRIDES, {}).items():  # moves made by hand in the dashboard win
-    if k in labels and v in cats:
+overrides = load(OVERRIDES, {})
+for k, v in overrides.items():  # moves made by hand in the dashboard win
+    if k in labels and v in cats and cats[v]["kind"] == byid[int(k)]["kind"]:
         labels[k] = v
 
 save(os.path.join(DATA, "labels.json"), labels)
@@ -54,8 +55,7 @@ src_info["sorted"] = os.path.abspath(dest)
 save(os.path.join(DATA, "source.json"), src_info)
 shutil.copy(CATEGORIES, os.path.join(DATA, "categories.json"))
 
-dupe_of = {d: g for g in dupes for d in g["dupes"]}
-byid = {r["id"]: r for r in recs}
+dupe_of = {d: g for g in dupes for d in g["dupes"] if str(d) not in overrides}  # moved out of _Review by hand
 
 
 def copy(src, dst):

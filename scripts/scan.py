@@ -20,7 +20,7 @@ except ImportError:
     pass
 
 sys.path.insert(0, os.path.dirname(__file__))
-from common import DATA, IMG, THUMBS, VID, save
+from common import DATA, IMG, THUMBS, VID, clear_library, save
 
 ap = argparse.ArgumentParser()
 ap.add_argument("source")
@@ -31,6 +31,7 @@ if not os.path.isdir(src):
     sys.exit(f"Folder not found: {src}")
 
 HAS_FFMPEG = shutil.which("ffmpeg") and shutil.which("ffprobe")
+clear_library()  # labels from an earlier scan would point at the wrong files
 MINI = os.path.join(DATA, "mini")  # 72px copies for the animation, so hundreds can move smoothly
 for d in (THUMBS, MINI):
     if os.path.isdir(d):
@@ -38,13 +39,21 @@ for d in (THUMBS, MINI):
     os.makedirs(d)
 
 
+_json_in = {}
+
+
+def json_files(d):
+    """The .json files in a folder, listed once per folder (Takeout folders hold thousands of files)."""
+    if d not in _json_in:
+        _json_in[d] = [f for f in os.listdir(d) if f.endswith(".json")]
+    return _json_in[d]
+
+
 def sidecar(path):
     """Google Takeout writes '<file>.json' or '<file>.supplemental-metadata.json' (often truncated)."""
     d, name = os.path.split(path)
     m = re.match(r"(.*?)(\(\d+\))(\.\w+)$", name)  # IMG_1(1).JPG -> IMG_1.JPG...(1).json
-    for f in os.listdir(d):
-        if not f.endswith(".json"):
-            continue
+    for f in json_files(d):
         if m and f.startswith(m.group(1) + m.group(3)) and f.endswith(m.group(2) + ".json"):
             return os.path.join(d, f)
         if not m and f.startswith(name + ".") and not re.search(r"\(\d+\)\.json$", f):
@@ -96,13 +105,15 @@ def process(args):
             rec["w"], rec["h"], rec["duration"] = video_info(path, thumb)
             if not os.path.exists(thumb):  # no ffmpeg: grey placeholder so the dashboard still works
                 Image.new("RGB", (256, 256), (60, 60, 66)).save(thumb)
+                rec["placeholder"] = True
         else:
             with Image.open(path) as im:
                 rec["w"], rec["h"] = im.size
                 im.draft("RGB", (512, 512))
                 square(ImageOps.exif_transpose(im)).save(thumb, quality=80)
         with Image.open(thumb) as t:
-            rec["phash"] = str(imagehash.phash(t))
+            if not rec.get("placeholder"):  # identical grey placeholders would all look like duplicates
+                rec["phash"] = str(imagehash.phash(t))
             t.convert("RGB").resize((72, 72)).save(os.path.join(MINI, f"{i}.jpg"), quality=72)
     except Exception as e:  # unreadable file: keep it in the inventory, flag it
         rec["error"] = str(e)[:200]
